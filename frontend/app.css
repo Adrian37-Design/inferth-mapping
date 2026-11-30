@@ -10069,7 +10069,7 @@ input:checked + .slider:before {
         touch-action: pan-y;
         padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px)) !important;
     }
-    body.mobile-drawer-open .sidebar-rail .rail-item {
+    body.mobile-drawer-open .sidebar-rail .rail-item:not(.hidden) {
         flex: 0 0 auto !important;
     }
     body.mobile-drawer-open {
@@ -10221,7 +10221,7 @@ input:checked + .slider:before {
         font-weight: 800 !important;
         color: #0f172a !important;
     }
-    .sidebar-rail .rail-item {
+    .sidebar-rail .rail-item:not(.hidden) {
         width: 100% !important;
         height: 42px !important;
         min-height: 42px !important;
@@ -10506,7 +10506,7 @@ input:checked + .slider:before {
         box-shadow: none !important;
     }
 
-    body.mobile-drawer-open .sidebar-rail .rail-item {
+    body.mobile-drawer-open .sidebar-rail .rail-item:not(.hidden) {
         flex: 0 0 auto !important;
         width: 100% !important;
     }
