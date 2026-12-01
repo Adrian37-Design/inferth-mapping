@@ -43,7 +43,7 @@ _UA = {
 _RATE_INTERVAL_S = 1.05
 _rate_lock = asyncio.Lock()
 _last_call = 0.0
-_PARAMS_VERSION = "valhalla-r75-a35-b4000-v2"
+_PARAMS_VERSION = "valhalla-r75-a35-b4000-v3"
 _MAX_TRACE_POINTS = 1400
 _OSRM_MATCH_BASE = "https://router.project-osrm.org"
 
@@ -383,19 +383,31 @@ async def _assemble(trace, resp):
         else:
             pos.append(_position_on_shape(shape, edges[mp["edge_index"]], mp.get("distance_along_edge", 0.0)))
 
-    line = [(trace[0]["lat"], trace[0]["lng"])]
+    line = []
     notes = []
     prev = None
     pending = []
-    bridge_budget = 6
+    bridge_budget = 8
     for i, p in enumerate(trace):
         raw = (p["lat"], p["lng"])
         if pos[i] is None:
             pending.append(raw)
             continue
         if prev is None:
-            line.extend(pending)
-            line.append(pos[i][1])
+            if pending:
+                start_pt = pending[0]
+                chord0 = _haversine_m(start_pt, pos[i][1])
+                dt0 = max(5.0, trace[i]["t"] - trace[0]["t"])
+                routed0 = await _bridge_gap(start_pt, pos[i][1], dt0) if (bridge_budget > 0 and chord0 >= 60) else None
+                if routed0:
+                    bridge_budget -= 1
+                    line.extend(routed0)
+                    notes.append("bridge-start")
+                else:
+                    line.extend(pending)
+                    line.append(pos[i][1])
+            else:
+                line.append(pos[i][1])
         else:
             j = prev
             discontinuous = mps[j].get("end_route_discontinuity") or mps[i].get("begin_route_discontinuity")
@@ -445,8 +457,20 @@ async def _assemble(trace, resp):
                 line.extend(_sub_shape(shape, pos[j][0], pos[i][0], pos[j][1], pos[i][1])[1:])
         pending = []
         prev = i
-    line.extend(pending)
-    line.append((trace[-1]["lat"], trace[-1]["lng"]))
+    if pending:
+        end_pt = pending[-1]
+        if prev is not None and bridge_budget > 0 and _haversine_m(pos[prev][1], end_pt) >= 60:
+            dt_end = max(5.0, trace[-1]["t"] - trace[prev].get("t_end", trace[prev]["t"]))
+            routed_end = await _bridge_gap(pos[prev][1], end_pt, dt_end)
+            if routed_end:
+                line.extend(routed_end[1:])
+                notes.append("bridge-end")
+            else:
+                line.extend(pending)
+        else:
+            line.extend(pending)
+    if not line:
+        line = [(p["lat"], p["lng"]) for p in trace]
 
     dedup = [line[0]]
     for q in line[1:]:
@@ -475,10 +499,14 @@ async def match_trip_shape(points: Sequence[dict], before=None, after=None) -> O
     trace = [{"lat": float(p["lat"]), "lng": float(p["lng"]), "t": float(p["t"])} for p in points]
     trace.sort(key=lambda p: p["t"])
     if before:
-        anchor = {"lat": float(before[0]), "lng": float(before[1]), "t": trace[0]["t"] - 5.0}
+        b_pt = (float(before[0]), float(before[1]))
+        dt_before = max(10.0, _haversine_m(b_pt, (trace[0]["lat"], trace[0]["lng"])) / 12.0)
+        anchor = {"lat": b_pt[0], "lng": b_pt[1], "t": trace[0]["t"] - dt_before}
         trace = [anchor] + trace
     if after:
-        anchor = {"lat": float(after[0]), "lng": float(after[1]), "t": trace[-1]["t"] + 5.0}
+        a_pt = (float(after[0]), float(after[1]))
+        dt_after = max(10.0, _haversine_m((trace[-1]["lat"], trace[-1]["lng"]), a_pt) / 12.0)
+        anchor = {"lat": a_pt[0], "lng": a_pt[1], "t": trace[-1]["t"] + dt_after}
         trace = trace + [anchor]
     if len(trace) < 2:
         return None

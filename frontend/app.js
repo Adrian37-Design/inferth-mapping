@@ -5991,28 +5991,16 @@ async function snapRouteToRoad(points, isCurrent = () => true) {
         });
     });
 
-    const lines = segments.map(seg => densifyCoordList(seg, 20)).filter(seg => seg.length > 1);
+    const lines = segments.filter(seg => seg.length > 1);
     if (lines.length === 0) return null;
     return { segments: lines, matched: results.some(runs => runs.some(run => run.routed)) };
 }
 
-// Raw route geometry: one polyline per travel piece, so raw lines never cross
-// a data gap or a stitched origin.
-// A trace only breaks where the vehicle really stopped reporting: a long
-// silence, or a jump no drive could have made. The old rule split every 150 m
-// chord, so a highway trace pinged 1 km apart shattered into single-point
-// parts that were then discarded — the map drew nothing at all for that trip.
-// Gap rule: see trackGapBetween() - the same one the timeline uses.
-
-// Drawing does NOT reuse splitIntoTravelPieces: those 5-minute / junction-wait
-// cuts exist to keep road-snapping honest, but as drawing cuts they severed a
-// perfectly recorded drive wherever the vehicle paused in traffic, so a single
-// trip drew as two strokes with a hole in the middle.
-function splitTraceAtGaps(points) {
+function splitTraceAtGaps(points, densify = false) {
     const segments = [];
     let run = [];
     const flush = () => {
-        if (run.length > 1) segments.push(densifyCoordList(run, 20));
+        if (run.length > 1) segments.push(densify ? densifyCoordList(run, 20) : run);
         run = [];
     };
     let prev = null;
@@ -6061,8 +6049,8 @@ function showRoutePolyline(points) {
         return;
     }
 
-    // Split at time gaps — never draw straight lines across gaps
-    const segments = splitTraceAtGaps(filtered);
+    // Split at time gaps and densify for playback
+    const segments = splitTraceAtGaps(filtered, true);
 
     // Remove any previous route for this vehicle
     if (selectedVehicle && routes[selectedVehicle.id]) {
@@ -7123,8 +7111,28 @@ async function _cachedOsrmLeg(a, b) {
     return picked;
 }
 
+function simplifyColinear(coords, tolMeters = 4) {
+    if (!Array.isArray(coords) || coords.length <= 2) return coords || [];
+    const out = [coords[0]];
+    let anchor = coords[0];
+    for (let i = 1; i < coords.length - 1; i++) {
+        const prev = anchor;
+        const curr = coords[i];
+        const next = coords[i + 1];
+        const segLenKm = haversineDistanceKm(prev[0], prev[1], next[0], next[1]);
+        if (segLenKm > 0.005) {
+            const devM = metersToPolyline(curr, [prev, next]);
+            if (devM <= tolMeters) continue; // redundant colinear point on straight diagonal
+        }
+        out.push(curr);
+        anchor = curr;
+    }
+    out.push(coords[coords.length - 1]);
+    return out;
+}
+
 async function roadifyStraightChords(segments, isCurrent = () => true) {
-    const srcSegs = Array.isArray(segments) ? segments : [];
+    const srcSegs = (Array.isArray(segments) ? segments : []).map(s => simplifyColinear(s, 4));
     const tasks = [];
     const perSegPlan = srcSegs.map(seg => {
         if (!Array.isArray(seg) || seg.length < 2) return null;

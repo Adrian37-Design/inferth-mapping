@@ -1,0 +1,64 @@
+# Automated monthly PostgreSQL backup stored as a downloadable GitHub Artifact.
+#
+# One-time setup in GitHub:
+#   Repository Settings -> Secrets and variables -> Actions -> New repository secret
+#   Name:  PROD_DATABASE_URL
+#   Value: Your Railway PostgreSQL *Public* connection URL
+#          (Railway Dashboard -> Postgres service -> Connect -> Public Network -> DATABASE_PUBLIC_URL)
+#
+# Runs automatically on the 1st of every month at 02:00 UTC, and can also be
+# triggered manually anytime via Actions -> Monthly PostgreSQL Backup -> Run workflow.
+
+name: Monthly PostgreSQL Backup
+
+on:
+  schedule:
+    - cron: '0 2 1 * *'
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify backup secret is configured
+        env:
+          PROD_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+        run: |
+          if [ -z "$PROD_DATABASE_URL" ]; then
+            echo "::error::Missing PROD_DATABASE_URL repository secret. Add your Railway Postgres Public Network URL (DATABASE_PUBLIC_URL) under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Install PostgreSQL client tools (latest PGDG)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17 || sudo apt-get install -y -qq postgresql-client
+
+      - name: Dump database and compress (.dump.gz)
+        id: dump
+        env:
+          PROD_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          STAMP=$(date -u +%Y-%m-%d_%H%MUTC)
+          FILE="inferth-pg-backup-${STAMP}.dump.gz"
+          pg_dump "$PROD_DATABASE_URL" --no-owner --no-acl --clean --if-exists | gzip -9 > "$FILE"
+          gzip -t "$FILE"
+          SIZE=$(du -h "$FILE" | cut -f1)
+          echo "Created backup $FILE ($SIZE)"
+          echo "filename=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload .dump.gz as GitHub Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.dump.outputs.filename }}
+          path: ${{ steps.dump.outputs.filename }}
+          retention-days: 90
+          if-no-files-found: error
