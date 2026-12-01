@@ -164,18 +164,22 @@ async def create_user(
     
     # Send Invite — WhatsApp when a phone number was given, email as well
     # whenever email delivery is configured.
-    if background_tasks:
+    if background_tasks and new_user.setup_token:
         base_url = settings.APP_BASE_URL.rstrip("/")
         link = f"{base_url}/static/signup.html?token={setup_token}"
+        tenant_row = (
+            await db.execute(select(Tenant).where(Tenant.id == new_user.tenant_id))
+        ).scalars().first()
+        company_name = tenant_row.name if tenant_row and tenant_row.name else "Inferth Mapping"
         if new_user.phone:
-            background_tasks.add_task(send_invite_whatsapp, new_user.phone, new_user.role, link)
+            background_tasks.add_task(send_invite_whatsapp, new_user.phone, setup_token, company_name)
         
-        subject = "Welcome to Console Telematics - Setup Your Account"
+        subject = f"Welcome to {company_name} - Set Your Password"
         html_content = f"""
         <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-            <h2 style="color: #00FF00; text-shadow: 0 0 10px rgba(0,255,0,0.3);">Welcome to Console Telematics!</h2>
+            <h2 style="color: #00FF00; text-shadow: 0 0 10px rgba(0,255,0,0.3);">Welcome to {company_name}!</h2>
             <p>You have been invited to join the platform as a <strong>{user_in.role}</strong>.</p>
-            <p>Please click the button below to set up your password and access your account:</p>
+            <p>Please click the button below to set your password and access your account:</p>
             <div style="text-align: center; margin: 30px 0;">
                 <a href="{link}" style="background-color: #00FF00; color: #1a1c23; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold; display: inline-block;">Set Up Account</a>
             </div>

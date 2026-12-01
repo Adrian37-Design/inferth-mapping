@@ -2697,13 +2697,13 @@
 
             <!-- Route Controls (Hidden by default) -->
             <div class="route-controls hidden" id="route-controls">
-                <button class="control-btn" id="play-route" title="Play Route" onclick="playRoute()">
+                <button type="button" class="control-btn" id="play-route" title="Play Route">
                     <i class="fas fa-play"></i>
                 </button>
-                <button class="control-btn" id="pause-route" title="Pause" onclick="pauseRoute()">
+                <button type="button" class="control-btn" id="pause-route" title="Pause">
                     <i class="fas fa-pause"></i>
                 </button>
-                <button class="control-btn" id="stop-route" title="Stop" onclick="stopRouteAndExit({ clearTimeline: true })">
+                <button type="button" class="control-btn" id="stop-route" title="Stop">
                     <i class="fas fa-stop"></i>
                 </button>
                 <div class="mode-selector">
@@ -3450,7 +3450,7 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=249"></script>
+    <script src="/static/app.js?v=250"></script>
     <script src="/static/geofence.js?v=11"></script>
     <script src="/static/insights.js?v=14"></script>
     <script src="/static/customer-billing.js?v=1"></script>

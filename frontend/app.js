@@ -6331,19 +6331,29 @@ if (centerMapBtn) {
     });
 }
 
-// Safe playback controls — wired inside DOMContentLoaded to ensure DOM is ready
-document.addEventListener('DOMContentLoaded', () => {
+// Safe playback controls — wired whether DOMContentLoaded has fired or not
+function _wirePlaybackControls() {
     const playRouteBtn = document.getElementById('play-route');
-    if (playRouteBtn) playRouteBtn.addEventListener('click', () => playRoute());
+    if (playRouteBtn && !playRouteBtn.dataset.wired) {
+        playRouteBtn.dataset.wired = '1';
+        playRouteBtn.addEventListener('click', () => playRoute());
+    }
 
     const pauseRouteBtn = document.getElementById('pause-route');
-    if (pauseRouteBtn) pauseRouteBtn.addEventListener('click', () => pauseRoute());
+    if (pauseRouteBtn && !pauseRouteBtn.dataset.wired) {
+        pauseRouteBtn.dataset.wired = '1';
+        pauseRouteBtn.addEventListener('click', () => pauseRoute());
+    }
 
     const stopRouteBtn = document.getElementById('stop-route');
-    if (stopRouteBtn) stopRouteBtn.addEventListener('click', () => stopRouteAndExit({ clearTimeline: true }));
+    if (stopRouteBtn && !stopRouteBtn.dataset.wired) {
+        stopRouteBtn.dataset.wired = '1';
+        stopRouteBtn.addEventListener('click', () => stopRouteAndExit({ clearTimeline: true }));
+    }
 
     const playbackSpeedInput = document.getElementById('playback-speed');
-    if (playbackSpeedInput) {
+    if (playbackSpeedInput && !playbackSpeedInput.dataset.wired) {
+        playbackSpeedInput.dataset.wired = '1';
         playbackSpeedInput.addEventListener('input', (e) => {
             const valSpan = document.getElementById('speed-value');
             if (valSpan) valSpan.textContent = `${e.target.value}x`;
@@ -6354,7 +6364,12 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
     }
-});
+}
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', _wirePlaybackControls);
+} else {
+    _wirePlaybackControls();
+}
 
 // Timeline slider for scrubbing
 const timelineSlider = document.getElementById('timeline-slider');
@@ -6613,7 +6628,7 @@ function trailBreakSet() {
         }
         const gapMins = Math.abs(parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp)) / 60000;
         const jumpKm = haversineDistanceKm(a.lat, a.lng, b.lat, b.lng);
-        if (gapMins > 120 || jumpKm > TRACE_JUMP_KM) breaks.add(i);
+        if (gapMins > 120 || jumpKm > TRACK_JUMP_KM) breaks.add(i);
     }
     return breaks;
 }
@@ -7387,7 +7402,7 @@ async function renderAndPrepareRouteOnMap(id, inputPoints, autoPlay = false, opt
         return true;
     }
 
-    drawRouteLayers(id, traceSegments, waypoints, true);
+    drawRouteLayers(id, autoPlay ? traceSegments.map(seg => densifyCoordList(seg, 20)) : traceSegments, waypoints, true);
 
     const prepareDrawSegments = async () => {
         const matched = await buildMatchedTripSegments(id, trips, isCurrent);

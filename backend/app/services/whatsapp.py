@@ -283,9 +283,12 @@ async def send_whatsapp(msisdn: str, text: str) -> bool:
 
 
 async def send_invite_whatsapp(msisdn: str, setup_token: str, tenant_name: str | None = None) -> bool:
-    """Send user onboarding invite with setup link via WhatsApp."""
+    """Send user onboarding invite with a single password-setup link via WhatsApp."""
     base_url = settings.APP_BASE_URL.rstrip("/")
-    link = f"{base_url}/static/login.html?token={setup_token}#set-password"
+    if str(setup_token).startswith(("http://", "https://")):
+        link = str(setup_token)
+    else:
+        link = f"{base_url}/static/signup.html?token={setup_token}"
     company = tenant_name or "Inferth Mapping"
 
     text = (
