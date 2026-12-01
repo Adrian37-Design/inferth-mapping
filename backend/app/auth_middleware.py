@@ -72,6 +72,51 @@ async def get_current_user(
     if token_tv != (user.token_version or 0):
         raise credentials_exception
 
+    # Billing enforcement: freeze ALL services once payment is >3 days past due.
+    # Platform super-admins (tenant_id == 1) are never frozen.
+    if getattr(user, 'tenant_id', None) != 1 and getattr(user, 'tenant', None) is not None:
+        tenant_obj = user.tenant
+        try:
+            if not getattr(tenant_obj, 'is_frozen', False) and tenant_obj.next_billing_date is not None:
+                from app.services.reseller_enforcement import grace_info, is_recurring_tenant
+                if is_recurring_tenant(tenant_obj) and grace_info(tenant_obj)["overdue_past_grace"]:
+                    import datetime as _dt
+                    tenant_obj.is_frozen = True
+                    tenant_obj.frozen_since = _dt.datetime.now(_dt.timezone.utc)
+                    tenant_obj.subscription_status = "past_due"
+                    await db.commit()
+        except Exception:
+            pass
+
+        if getattr(tenant_obj, 'is_frozen', False):
+            path = getattr(request, 'url', None)
+            path_str = str(path.path) if path else ''
+            always_allowed = (path_str == '/auth/me' or path_str.startswith('/auth/logout'))
+            is_company_admin = user.role in ('admin', 'super_admin') or bool(user.is_admin)
+            payment_prefixes = (
+                '/payments/paynow/',
+                '/payments/manual/',
+                '/payments/status/',
+                '/payments/wallet',
+                '/payments/enterprise/',
+                '/resellers/payment-destination',
+                '/resellers/manual-payments',
+                '/resellers/my-plan',
+                '/resellers/my-invoices',
+                '/customer-billing/',
+            )
+            admin_payment_allowed = is_company_admin and any(
+                path_str.startswith(p) for p in payment_prefixes
+            )
+            if not always_allowed and not admin_payment_allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                    detail=(
+                        "Account suspended: overdue payment past the 3-day grace period. "
+                        "All services are frozen until payment is received."
+                    ),
+                )
+
     return user
 
 async def get_current_user_optional(

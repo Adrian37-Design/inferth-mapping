@@ -44,7 +44,11 @@ class Tenant(Base):
     # Customer billed by a reseller tenant: that reseller's tenant id.
     # NULL = billed directly by Inferth (or this tenant is itself the reseller).
     reseller_tenant_id = Column(Integer, ForeignKey("tenants.id"), nullable=True, index=True)
-    
+    # Billing enforcement: set True when a reseller's payment is overdue by >3 days.
+    # All users under this tenant see a frozen-service error until payment clears.
+    is_frozen = Column(Boolean, default=False, nullable=False)
+    frozen_since = Column(DateTime(timezone=True), nullable=True)   # when enforcement started
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 

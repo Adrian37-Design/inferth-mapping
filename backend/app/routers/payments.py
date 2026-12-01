@@ -456,13 +456,14 @@ async def _apply_paid_subscription(db: AsyncSession, txn: Transaction, tenant: T
     if not claim.rowcount:
         return False
 
+    from app.services.reseller_enforcement import unfreeze_tenant_on_payment
+
     label, cycle, days = _subscription_state(txn.plan_name, txn.billing_period)
     tenant.plan = label
     tenant.billing_cycle = cycle
-    tenant.subscription_status = "active"
-    tenant.next_billing_date = (
-        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)
-        if days else None
+    unfreeze_tenant_on_payment(
+        tenant,
+        days=(None if days == 30 else (days or 0)),
     )
     return True
 
@@ -616,6 +617,8 @@ async def _refresh_paynow_status(db: AsyncSession, txn: Optional[Transaction]) -
                     tenant.billing_cycle = "Prepaid"
                     tenant.subscription_status = "active"
                     tenant.next_billing_date = None
+                    tenant.is_frozen = False
+                    tenant.frozen_since = None
             elif plan.startswith("Feature_"):
                 # A feature bought separately: record the entitlement once.
                 from app.services import usage_billing as ub
@@ -788,6 +791,11 @@ async def cancel_subscription(
     ).scalars().first()
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
+    if getattr(tenant, "is_frozen", False):
+        raise HTTPException(
+            status_code=402,
+            detail="Your account is suspended due to an overdue balance. Settle your overdue payment before cancelling.",
+        )
 
     tenant.subscription_status = "cancelled"
     tenant.next_billing_date = None
@@ -820,6 +828,11 @@ async def activate_prepaid_plan(
     ).scalars().first()
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
+    if getattr(tenant, "is_frozen", False):
+        raise HTTPException(
+            status_code=402,
+            detail="Your account is suspended due to an overdue balance. Settle your overdue payment before switching plans.",
+        )
     if float(tenant.wallet_balance_usd or 0) <= 0:
         raise HTTPException(status_code=400, detail="Top up the wallet before activating Prepaid.")
 

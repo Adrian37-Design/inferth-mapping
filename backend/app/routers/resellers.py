@@ -642,10 +642,11 @@ async def _activate_confirmed_package(
             ))
             created = True
 
+        from app.services.reseller_enforcement import unfreeze_tenant_on_payment
+
         tenant.plan = "Console Rental"
         tenant.billing_cycle = "Rental"
-        tenant.subscription_status = "active"
-        tenant.next_billing_date = now + datetime.timedelta(days=30)
+        unfreeze_tenant_on_payment(tenant, now=now)
         model_label = "Model B (Revenue Share)" if model == "MODEL_B" else "Model A (Wholesale Rental)"
         return {
             "kind": "reseller_rental",
@@ -662,13 +663,18 @@ async def _activate_confirmed_package(
 
     tier = (payment.package_tier or "").strip().lower()
     if tier in ("basic", "premium", "enterprise"):
+        from app.services.reseller_enforcement import unfreeze_tenant_on_payment
+
         plan_key = (payment.payment_plan or "monthly").strip().lower()
         cycle, days = PACKAGE_PLAN_STATE.get(plan_key, PACKAGE_PLAN_STATE["monthly"])
         label = {"basic": "Basic", "premium": "Premium", "enterprise": "Enterprise"}[tier]
         tenant.plan = "Starter Pass" if plan_key == "onceoff_lifetime" else label
         tenant.billing_cycle = cycle
-        tenant.subscription_status = "active"
-        tenant.next_billing_date = now + datetime.timedelta(days=days) if days else None
+        unfreeze_tenant_on_payment(
+            tenant,
+            days=(None if days == 30 else (days or 0)),
+            now=now,
+        )
         return {
             "kind": "package",
             "tier": tier,
@@ -798,6 +804,10 @@ async def list_all_reseller_contracts(
             "tenant_id": contract.tenant_id,
             "tenant_name": tenant.name,
             "tenant_plan": tenant.plan,
+            "subscription_status": tenant.subscription_status,
+            "next_billing_date": tenant.next_billing_date.isoformat() if tenant.next_billing_date else None,
+            "is_frozen": bool(getattr(tenant, "is_frozen", False)),
+            "frozen_since": tenant.frozen_since.isoformat() if getattr(tenant, "frozen_since", None) else None,
             "model": contract.model,
             "status": contract.status,
             "commission_pct": contract.commission_pct,
@@ -834,6 +844,11 @@ async def create_reseller_contract(
     if req.model not in ("MODEL_A", "MODEL_B"):
         raise HTTPException(status_code=400, detail="Model must be MODEL_A or MODEL_B.")
 
+    from app.services.reseller_enforcement import add_one_month
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    next_due = add_one_month(now)
+
     contract = ResellerContract(
         tenant_id=req.tenant_id,
         model=req.model,
@@ -844,8 +859,20 @@ async def create_reseller_contract(
         custom_pricing_json=req.custom_pricing_json,
         billing_day_of_month=req.billing_day_of_month,
         notes=req.notes,
+        commenced_at=now,
     )
     db.add(contract)
+
+    # Set / reset next_billing_date (1 month from now) on the tenant
+    t_res2 = await db.execute(select(Tenant).where(Tenant.id == req.tenant_id))
+    tenant_obj = t_res2.scalar_one_or_none()
+    if tenant_obj:
+        tenant_obj.next_billing_date = next_due
+        tenant_obj.is_frozen = False
+        tenant_obj.frozen_since = None
+        if req.status == "active":
+            tenant_obj.subscription_status = "active"
+
     await db.commit()
     await db.refresh(contract)
     return {"message": "Reseller contract created successfully.", "contract_id": contract.id}
@@ -884,6 +911,17 @@ async def update_reseller_contract(
         contract.billing_day_of_month = req.billing_day_of_month
     if req.notes is not None:
         contract.notes = req.notes
+
+    if contract.status == "active":
+        from app.services.reseller_enforcement import add_one_month
+        t_res = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
+        tenant_obj = t_res.scalar_one_or_none()
+        if tenant_obj:
+            if tenant_obj.next_billing_date is None:
+                tenant_obj.next_billing_date = add_one_month()
+            tenant_obj.is_frozen = False
+            tenant_obj.frozen_since = None
+            tenant_obj.subscription_status = "active"
 
     await db.commit()
     return {"message": "Contract updated successfully."}
@@ -971,6 +1009,21 @@ async def trigger_generate_invoice(
     }
 
 
+async def _mark_reseller_invoice_paid(db: AsyncSession, inv: ResellerInvoice) -> None:
+    """Mark a wholesale invoice paid, unfreeze the tenant, and schedule next payment 1 month out."""
+    from app.services.reseller_enforcement import unfreeze_tenant_on_payment
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    inv.status = "paid"
+    if not inv.paid_at:
+        inv.paid_at = now
+    tenant_obj = (
+        await db.execute(select(Tenant).where(Tenant.id == inv.tenant_id))
+    ).scalar_one_or_none()
+    if tenant_obj:
+        unfreeze_tenant_on_payment(tenant_obj, now=now)
+
+
 @admin_router.patch("/invoices/{invoice_id}/status")
 async def update_invoice_status(
     invoice_id: int,
@@ -986,9 +1039,10 @@ async def update_invoice_status(
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found.")
 
-    inv.status = req.status
-    if req.status == "paid" and not inv.paid_at:
-        inv.paid_at = datetime.datetime.now(datetime.timezone.utc)
+    if req.status == "paid":
+        await _mark_reseller_invoice_paid(db, inv)
+    else:
+        inv.status = req.status
     if req.notes:
         inv.notes = f"{inv.notes or ''}\n{req.notes}".strip()
 
@@ -1007,8 +1061,8 @@ async def settle_reseller_invoice(
     inv = res.scalar_one_or_none()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found.")
-    inv.status = "paid"
-    inv.paid_at = datetime.datetime.now(datetime.timezone.utc)
+
+    await _mark_reseller_invoice_paid(db, inv)
     await db.commit()
     return {"message": "Invoice marked as settled.", "invoice_id": invoice_id}
 

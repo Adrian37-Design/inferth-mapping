@@ -33,6 +33,169 @@ let playbackSegments = null;
 let playbackBreakIndexes = new Set(); // playbackRoute indices where the drawn route really breaks
 let playbackBreakRoute = null; // the exact array playbackBreakIndexes describes
 let playbackMarker = null;
+
+// ── Billing enforcement: show a freeze notice / billing-only lock when a company
+//    is suspended after exceeding the 3-day grace period, and an amber warning
+//    banner while inside the 3-day grace window.
+window._frozenBillingMode = false;
+
+window._showFrozenAccountBanner = function(message, sub) {
+    if (window.AuthManager && typeof window.AuthManager.isPlatformAdmin === 'function' && window.AuthManager.isPlatformAdmin()) {
+        return; // Platform super-admin is never blocked
+    }
+    if (window._frozenBillingMode) return; // Admin already in billing-only mode to pay
+    const existing = document.getElementById('account-frozen-overlay');
+    if (existing) return;
+
+    const isAdmin = !!(window.AuthManager && typeof window.AuthManager.isAdmin === 'function' && window.AuthManager.isAdmin());
+    const effectiveSub = sub || (window.AuthManager && window.AuthManager.user && window.AuthManager.user.subscription) || null;
+    const dueStr = effectiveSub && effectiveSub.next_billing ? new Date(effectiveSub.next_billing).toLocaleDateString() : null;
+
+    const overlay = document.createElement('div');
+    overlay.id = 'account-frozen-overlay';
+    overlay.style.cssText = [
+        'position:fixed', 'inset:0', 'z-index:99999',
+        'background:rgba(15,23,42,0.96)',
+        'display:flex', 'flex-direction:column',
+        'align-items:center', 'justify-content:center',
+        'gap:16px', 'padding:32px', 'text-align:center',
+    ].join(';');
+
+    const safeMsg = typeof escapeHTML === 'function' ? escapeHTML(message || '') : String(message || '');
+    const dueNote = dueStr ? `<div style="color:#fca5a5;font-size:0.84rem;">Payment due date: <strong>${typeof escapeHTML === 'function' ? escapeHTML(dueStr) : dueStr}</strong> (3-day grace period expired)</div>` : '';
+    const adminAction = isAdmin
+        ? `<button type="button" id="frozen-go-pay-btn" onclick="window._enterFrozenBillingMode()"
+            style="background:#ea580c;color:#fff;border:none;border-radius:8px;
+                   padding:11px 26px;font-size:0.92rem;font-weight:700;cursor:pointer;">
+            Make Payment to Restore Services
+           </button>`
+        : `<div style="color:#94a3b8;font-size:0.82rem;">Please contact your company administrator to settle the overdue balance and restore access.</div>`;
+
+    overlay.innerHTML = `
+        <div style="font-size:3rem;">🔒</div>
+        <div style="font-size:1.35rem;font-weight:800;color:#f87171;">Services Temporarily Frozen</div>
+        <div style="max-width:500px;color:#cbd5e1;font-size:0.95rem;line-height:1.6;">
+            ${safeMsg || 'Your company account has an overdue payment past the 3-day grace period. All tracking, alerts, and fleet services are frozen until payment is received.'}
+        </div>
+        ${dueNote}
+        <div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin-top:8px;">
+            ${adminAction}
+            <button type="button" onclick="window.AuthManager && window.AuthManager.logout()"
+                style="background:#334155;color:#fff;border:1px solid #475569;border-radius:8px;
+                       padding:11px 24px;font-size:0.9rem;font-weight:700;cursor:pointer;">
+                Logout
+            </button>
+        </div>
+    `;
+    document.body.appendChild(overlay);
+    if (!isAdmin) {
+        document.querySelectorAll('button, input, select, textarea, a').forEach(el => {
+            if (!overlay.contains(el)) el.setAttribute('disabled', 'true');
+        });
+    }
+};
+
+window._enterFrozenBillingMode = function() {
+    window._frozenBillingMode = true;
+    const overlay = document.getElementById('account-frozen-overlay');
+    if (overlay) overlay.remove();
+
+    // Lock every navigation item except Billing so only payment can be made
+    document.querySelectorAll('.rail-item').forEach(btn => {
+        const tab = btn.getAttribute('data-tab');
+        if (tab !== 'tab-billing') {
+            btn.dataset.frozenLocked = '1';
+            btn.style.opacity = '0.35';
+            btn.style.pointerEvents = 'none';
+            btn.title = 'Services frozen — complete payment in Billing to unlock';
+        } else {
+            btn.style.opacity = '';
+            btn.style.pointerEvents = '';
+        }
+    });
+    const searchEl = document.getElementById('global-search-input');
+    if (searchEl) searchEl.disabled = true;
+
+    if (!document.getElementById('frozen-billing-bar')) {
+        const bar = document.createElement('div');
+        bar.id = 'frozen-billing-bar';
+        bar.style.cssText = [
+            'position:fixed', 'top:0', 'left:0', 'right:0', 'z-index:99990',
+            'background:#b91c1c', 'color:#fff', 'padding:10px 18px',
+            'display:flex', 'align-items:center', 'justify-content:space-between',
+            'gap:12px', 'flex-wrap:wrap', 'font-size:0.84rem', 'font-weight:600',
+            'box-shadow:0 4px 16px rgba(0,0,0,0.25)',
+        ].join(';');
+        bar.innerHTML = `
+            <div>🔒 <strong>Services Frozen:</strong> Payment is overdue past the 3-day grace period. Complete payment below to restore your company&rsquo;s access.</div>
+            <button type="button" onclick="window.AuthManager && window.AuthManager.logout()"
+                style="background:#7f1d1d;color:#fff;border:1px solid rgba(255,255,255,0.25);
+                       border-radius:6px;padding:5px 14px;font-size:0.78rem;font-weight:700;cursor:pointer;">
+                Logout
+            </button>
+        `;
+        document.body.appendChild(bar);
+    }
+
+    if (typeof window.switchTab === 'function') {
+        window.switchTab('tab-billing');
+    }
+};
+
+window._showGracePeriodBanner = function(sub) {
+    if (window.AuthManager && typeof window.AuthManager.isPlatformAdmin === 'function' && window.AuthManager.isPlatformAdmin()) {
+        return;
+    }
+    if (document.getElementById('grace-period-banner') || document.getElementById('account-frozen-overlay')) return;
+    const dueStr = sub && sub.next_billing ? new Date(sub.next_billing).toLocaleDateString() : 'recently';
+    const graceStr = sub && sub.grace_expires_at ? new Date(sub.grace_expires_at).toLocaleDateString() : '3 days';
+    const isAdmin = !!(window.AuthManager && typeof window.AuthManager.isAdmin === 'function' && window.AuthManager.isAdmin());
+
+    const banner = document.createElement('div');
+    banner.id = 'grace-period-banner';
+    banner.style.cssText = [
+        'position:fixed', 'bottom:16px', 'right:16px', 'z-index:99980',
+        'max-width:440px', 'background:#fffbeb', 'border:1px solid #f59e0b',
+        'border-left:5px solid #d97706', 'border-radius:10px', 'padding:12px 14px',
+        'box-shadow:0 10px 25px rgba(15,23,42,0.18)', 'font-size:0.82rem',
+        'color:#78350f', 'display:flex', 'flex-direction:column', 'gap:8px',
+    ].join(';');
+    banner.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+            <div>
+                <strong style="color:#92400e;">⚠ Payment Due &mdash; 3-Day Grace Period</strong>
+                <div style="margin-top:3px;line-height:1.45;">
+                    Payment was due on <strong>${typeof escapeHTML === 'function' ? escapeHTML(dueStr) : dueStr}</strong>.
+                    Pay by <strong>${typeof escapeHTML === 'function' ? escapeHTML(graceStr) : graceStr}</strong> or all company services will freeze automatically.
+                </div>
+            </div>
+            <button type="button" onclick="this.closest('#grace-period-banner').remove()"
+                style="background:none;border:none;color:#92400e;font-size:1rem;cursor:pointer;line-height:1;">&times;</button>
+        </div>
+        ${isAdmin ? `<div style="display:flex;justify-content:flex-end;">
+            <button type="button" onclick="window.switchTab && window.switchTab('tab-billing')"
+                style="background:#d97706;color:#fff;border:none;border-radius:6px;padding:5px 12px;font-size:0.76rem;font-weight:700;cursor:pointer;">
+                Go to Billing
+            </button>
+        </div>` : ''}
+    `;
+    document.body.appendChild(banner);
+};
+
+window._clearFrozenAccountBanner = function() {
+    window._frozenBillingMode = false;
+    ['account-frozen-overlay', 'frozen-billing-bar', 'grace-period-banner'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.remove();
+    });
+    document.querySelectorAll('.rail-item[data-frozen-locked="1"]').forEach(btn => {
+        delete btn.dataset.frozenLocked;
+        btn.style.opacity = '';
+        btn.style.pointerEvents = '';
+    });
+    const searchEl = document.getElementById('global-search-input');
+    if (searchEl) searchEl.disabled = false;
+};
 let editingVehicleId = null;
 let allVehicles = [];
 let isHistoryMode = false;
@@ -859,6 +1022,9 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 window.switchTab = function(targetId) {
+    if (window._frozenBillingMode && targetId !== 'tab-billing') {
+        targetId = 'tab-billing';
+    }
     const railItems = document.querySelectorAll('.rail-item');
     const targetRail = document.querySelector(`.rail-item[data-tab="${targetId}"]`);
     
@@ -1003,7 +1169,8 @@ function loadBillingData() {
     if (!user || !user.subscription) return;
 
     const sub = user.subscription;
-    const active = String(sub.status || '').toLowerCase() === 'active';
+    const rawStatus = String(sub.status || '').toLowerCase();
+    const active = rawStatus === 'active' || rawStatus === 'past_due';
     // Normalize plan naming (support both "Pro" and "Professional")
     const normalizedPlan = (sub.plan === 'Pro' || sub.plan === 'Professional' || sub.plan === 'Premium') ? 'Premium' : sub.plan;
 
@@ -1016,8 +1183,16 @@ function loadBillingData() {
 
     if (planName) planName.textContent = active ? (normalizedPlan + ' Plan') : 'No Active Plan';
     if (statusText) {
-        statusText.textContent = sub.status ? (sub.status.charAt(0).toUpperCase() + sub.status.slice(1)) : 'Inactive';
-        statusText.style.color = active ? 'var(--success)' : 'var(--danger)';
+        if (sub.is_frozen) {
+            statusText.textContent = 'Frozen (Overdue)';
+            statusText.style.color = 'var(--danger)';
+        } else if (sub.in_grace_period || rawStatus === 'past_due') {
+            statusText.textContent = 'Past Due (Grace Period)';
+            statusText.style.color = '#d97706';
+        } else {
+            statusText.textContent = sub.status ? (sub.status.charAt(0).toUpperCase() + sub.status.slice(1)) : 'Inactive';
+            statusText.style.color = active ? 'var(--success)' : 'var(--danger)';
+        }
     }
     if (cycleText) cycleText.textContent = active ? (sub.cycle || 'Monthly') : '\u2014';
     if (nextDate) {
@@ -8837,7 +9012,14 @@ async function loadCompanies() {
             const planOptions = planChoices.map(p =>
                 `<option value="${p}"${p.toLowerCase() === currentPlan.toLowerCase() ? ' selected' : ''}>${p}</option>`
             ).join('');
-            const planStatus = String(c.subscription_status || 'active').toLowerCase() === 'active' ? '' : ' \u00b7 ' + (c.subscription_status || '');
+            const planStatus = c.is_frozen
+                ? ' \u00b7 <span style="color:#b91c1c;font-weight:700;">FROZEN</span>'
+                : (String(c.subscription_status || 'active').toLowerCase() === 'active'
+                    ? ''
+                    : ' \u00b7 <span style="color:#d97706;font-weight:700;">' + escapeHTML(String(c.subscription_status || '')) + '</span>');
+            const nextDueLabel = c.next_billing_date
+                ? ' \u00b7 Due ' + new Date(c.next_billing_date).toLocaleDateString()
+                : '';
 
             return `
             <tr>
@@ -8857,11 +9039,14 @@ async function loadCompanies() {
                     <select class="form-select-small" onchange="changeCompanyPlan(${c.id}, this, '${safePlan}')" style="font-size:0.78rem; padding:4px 8px; border-radius:6px; border:1px solid #cbd5e1; background:#fff; font-weight:600; color:#0f172a;">
                         ${planOptions}
                     </select>
-                    <div id="company-plan-note-${c.id}" class="text-muted" style="font-size:10px; margin-top:2px;">${c.billing_cycle || 'Monthly'}${planStatus}</div>
+                    <div id="company-plan-note-${c.id}" class="text-muted" style="font-size:10px; margin-top:2px;">${escapeHTML(c.billing_cycle || 'Monthly')}${nextDueLabel}${planStatus}</div>
                 </td>
                 <td class="text-muted"><small>#${c.id}</small></td>
                 <td class="text-right">
                     <div class="action-buttons" style="justify-content:flex-end; gap:8px;">
+                        ${(c.is_frozen || String(c.subscription_status || '').toLowerCase() === 'past_due')
+                            ? `<button type="button" class="btn-secondary" style="font-size:0.72rem;padding:4px 8px;background:#dcfce7;color:#15803d;border:1px solid #86efac;border-radius:6px;font-weight:700;cursor:pointer;" title="Record payment & unfreeze (+1 month)" onclick="unfreezeCompanyBilling(${c.id}, '${safeName}')">Unfreeze</button>`
+                            : ''}
                         <button class="icon-btn edit-btn" title="Edit Company & Theme" onclick="openEditCompanyModal(${c.id}, '${safeName}', '${safeLogo}', ${hasCustom}, '${primaryColor}', '${secondaryColor}', '${navbarBg}', '${navbarTextColor}')">
                             <i class="fas fa-edit"></i>
                         </button>
@@ -8879,6 +9064,20 @@ async function loadCompanies() {
         tableBody.innerHTML = `<tr><td colspan="5" class="text-center text-error">Failed to load companies: ${escapeHTML(error.message)}</td></tr>`;
     }
 }
+
+window.unfreezeCompanyBilling = async function(id, name) {
+    if (!confirm('Confirm payment received for "' + name + '"?\n\nThis will unfreeze all services for this company and schedule their next payment 1 month from today.')) return;
+    try {
+        const res = await window.AuthManager.fetchAPI(`/admin/tenants/${id}/unfreeze`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        alert(data.message || 'Company unfrozen.');
+        loadCompanies();
+        if (typeof window.loadAdminResellers === 'function') window.loadAdminResellers();
+    } catch (err) {
+        alert('Could not unfreeze company: ' + err.message);
+    }
+};
 
 // Assign a company's subscription plan by hand (platform administrator).
 window.changeCompanyPlan = async function (id, selectEl, previousPlan) {
@@ -9122,9 +9321,16 @@ window.loadAdminResellers = async function() {
                     ? '<span class="badge" style="background:#e0f2fe; color:#0369a1; font-weight:600;">Model A (Wholesale)</span>'
                     : '<span class="badge" style="background:#fef3c7; color:#b45309; font-weight:600;">Model B (Revenue Share)</span>';
                 
-                const statusBadge = c.status === 'active'
-                    ? '<span class="badge" style="background:#dcfce7; color:#15803d;">Active</span>'
-                    : '<span class="badge" style="background:#fee2e2; color:#b91c1c;">Paused</span>';
+                const statusBadge = c.is_frozen
+                    ? '<span class="badge" style="background:#fee2e2; color:#b91c1c; font-weight:700;">FROZEN</span>'
+                    : (String(c.subscription_status || '').toLowerCase() === 'past_due'
+                        ? '<span class="badge" style="background:#fef3c7; color:#b45309; font-weight:700;">Grace Period</span>'
+                        : (c.status === 'active'
+                            ? '<span class="badge" style="background:#dcfce7; color:#15803d;">Active</span>'
+                            : '<span class="badge" style="background:#fee2e2; color:#b91c1c;">Paused</span>'));
+                const nextDueText = c.next_billing_date
+                    ? `<div style="font-size:0.72rem; color:#64748b; margin-top:2px;">Next payment: ${new Date(c.next_billing_date).toLocaleDateString()}</div>`
+                    : '';
 
                 return `
                     <tr>
@@ -9134,7 +9340,7 @@ window.loadAdminResellers = async function() {
                         </td>
                         <td>${modelBadge}</td>
                         <td><strong style="color:#0f172a;">${activeVeh}</strong> active</td>
-                        <td style="font-size:0.8rem; color:#475569;">${escapeHTML(terms)}</td>
+                        <td style="font-size:0.8rem; color:#475569;">${escapeHTML(terms)}${nextDueText}</td>
                         <td>${statusBadge}</td>
                         <td class="text-right">
                             <div class="action-buttons" style="justify-content:flex-end; gap:6px;">
@@ -10333,7 +10539,8 @@ window.applySubscriptionGate = function () {
         return;
     }
 
-    const active = String(sub.status || '').toLowerCase() === 'active';
+    const subStatus = String(sub.status || '').toLowerCase();
+    const active = subStatus === 'active' || subStatus === 'past_due';
 
     if (active) {
         const mode = _subscriptionMode(sub);
@@ -10345,6 +10552,22 @@ window.applySubscriptionGate = function () {
             : rawPlan;
         const nameEl = document.getElementById('active-plan-name');
         if (nameEl) nameEl.textContent = (mode === 'prepaid' || mode === 'rental') ? planLabel : planLabel + ' Plan';
+        const statusBadgeEl = document.getElementById('active-plan-status');
+        if (statusBadgeEl) {
+            if (sub.is_frozen) {
+                statusBadgeEl.textContent = 'Frozen — Payment Overdue';
+                statusBadgeEl.style.background = '#fee2e2';
+                statusBadgeEl.style.color = '#b91c1c';
+            } else if (sub.in_grace_period || subStatus === 'past_due') {
+                statusBadgeEl.textContent = 'Past Due (3-Day Grace)';
+                statusBadgeEl.style.background = '#fef3c7';
+                statusBadgeEl.style.color = '#b45309';
+            } else {
+                statusBadgeEl.textContent = 'Active';
+                statusBadgeEl.style.background = '';
+                statusBadgeEl.style.color = '';
+            }
+        }
         const cycleEl = document.getElementById('active-plan-cycle');
         if (cycleEl) cycleEl.textContent = sub.cycle || '\u2014';
         const nextEl = document.getElementById('active-plan-next');
@@ -10358,8 +10581,17 @@ window.applySubscriptionGate = function () {
                 } else {
                     nextEl.textContent = sub.next_billing ? new Date(sub.next_billing).toLocaleDateString() : 'Top-up needed (0 days left)';
                 }
+            } else if (sub.next_billing) {
+                const dueLabel = new Date(sub.next_billing).toLocaleDateString();
+                if (sub.is_frozen && sub.grace_expires_at) {
+                    nextEl.textContent = dueLabel + ' (Grace ended ' + new Date(sub.grace_expires_at).toLocaleDateString() + ')';
+                } else if (sub.in_grace_period && sub.grace_expires_at) {
+                    nextEl.textContent = dueLabel + ' (Grace ends ' + new Date(sub.grace_expires_at).toLocaleDateString() + ')';
+                } else {
+                    nextEl.textContent = dueLabel;
+                }
             } else {
-                nextEl.textContent = sub.next_billing ? new Date(sub.next_billing).toLocaleDateString() : 'Not scheduled';
+                nextEl.textContent = 'Not scheduled';
             }
         }
 
@@ -12578,7 +12810,7 @@ window.submitResellerPlatformRentalProof = async function() {
                 num_vehicles: _fleetCount(),
                 package_tier: sub.model,
                 payment_plan: 'monthly',
-                tenant_id: 1
+                tenant_id: (window.AuthManager && window.AuthManager.user && window.AuthManager.user.tenant_id) || undefined
             })
         });
         var data = await res.json().catch(function() { return {}; });

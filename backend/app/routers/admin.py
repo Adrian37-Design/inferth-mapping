@@ -34,10 +34,8 @@ async def approve_payment(
     result = await db.execute(select(Tenant).where(Tenant.id == txn.tenant_id))
     tenant = result.scalars().first()
     if tenant:
-        tenant.subscription_status = "active"
-        # Set next billing to 30 days from now
-        now = datetime.datetime.now(datetime.timezone.utc)
-        tenant.next_billing_date = now + datetime.timedelta(days=30)
+        from app.services.reseller_enforcement import unfreeze_tenant_on_payment
+        unfreeze_tenant_on_payment(tenant)
     
     await db.commit()
     return {"message": f"Payment approved for {tenant.name}. Subscription active until {tenant.next_billing_date}"}
@@ -402,10 +400,11 @@ async def activate_enterprise_quote(
     if payload.vehicles is not None:
         txn.quote_vehicles = int(payload.vehicles)
 
+    from app.services.reseller_enforcement import unfreeze_tenant_on_payment
+
     tenant.plan = "Enterprise"
     tenant.billing_cycle = "Yearly" if yearly else "Monthly"
-    tenant.subscription_status = "active"
-    tenant.next_billing_date = now + datetime.timedelta(days=days)
+    unfreeze_tenant_on_payment(tenant, days=(365 if yearly else None), now=now)
 
     db.add(AuditLog(
         user_id=current_user.id,
@@ -493,11 +492,24 @@ async def set_tenant_plan(
         "billing_cycle": tenant.billing_cycle,
         "subscription_status": tenant.subscription_status,
     }
+    from app.services.reseller_enforcement import add_one_month
+
     tenant.plan = plan
     tenant.billing_cycle = cycle
-    # A plan assigned by hand is a live subscription; leaving a lapsed status
-    # behind would show "No Active Plan" in Billing right after being switched on.
+    # A plan assigned by hand is a live subscription; clear any overdue freeze
+    # and ensure recurring plans have a scheduled next payment 1 month ahead.
     tenant.subscription_status = "active"
+    tenant.is_frozen = False
+    tenant.frozen_since = None
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if plan in ("Starter Pass", "Prepaid") or cycle in ("Once-off", "Prepaid"):
+        tenant.next_billing_date = None
+    elif cycle == "Yearly":
+        if tenant.next_billing_date is None:
+            tenant.next_billing_date = now + datetime.timedelta(days=365)
+    else:
+        if tenant.next_billing_date is None:
+            tenant.next_billing_date = add_one_month(now)
 
     policy = resolve_policy(tenant)
 
@@ -525,6 +537,44 @@ async def set_tenant_plan(
         "plan": tenant.plan,
         "billing_cycle": tenant.billing_cycle,
         "subscription_status": tenant.subscription_status,
+        "next_billing_date": tenant.next_billing_date.isoformat() if tenant.next_billing_date else None,
+        "is_frozen": bool(getattr(tenant, "is_frozen", False)),
         "retention_tier": policy.tier,
         "retention_days": policy.retention_days,
+    }
+
+
+@router.post("/tenants/{tenant_id}/unfreeze")
+async def unfreeze_tenant_subscription(
+    tenant_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    """Super Admin: record payment received & unfreeze a suspended company (+1 month)."""
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalars().first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    from app.services.reseller_enforcement import unfreeze_tenant_on_payment
+
+    unfreeze_tenant_on_payment(tenant)
+    db.add(AuditLog(
+        user_id=current_user.id,
+        tenant_id=current_user.tenant_id,
+        action="TENANT_BILLING_UNFREEZE",
+        details={
+            "target_tenant": tenant.id,
+            "tenant_name": tenant.name,
+            "next_billing_date": tenant.next_billing_date.isoformat() if tenant.next_billing_date else None,
+        },
+        ip_address="127.0.0.1",
+    ))
+    await db.commit()
+    return {
+        "tenant_id": tenant.id,
+        "name": tenant.name,
+        "is_frozen": False,
+        "subscription_status": tenant.subscription_status,
+        "next_billing_date": tenant.next_billing_date.isoformat() if tenant.next_billing_date else None,
+        "message": f"{tenant.name} unfrozen and next payment scheduled for 1 month from today.",
     }

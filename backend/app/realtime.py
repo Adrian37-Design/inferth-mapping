@@ -36,6 +36,16 @@ class ConnectionManager:
     def disconnect(self, websocket: WebSocket):
         self.active_connections.pop(websocket, None)
 
+    async def disconnect_tenant(self, tenant_id: int):
+        """Immediately close all live WebSocket feeds for a frozen company."""
+        for conn, viewer in list(self.active_connections.items()):
+            if viewer.tenant_id == tenant_id and not viewer.is_super:
+                self.disconnect(conn)
+                try:
+                    await conn.close(code=4002)
+                except Exception:
+                    pass
+
     async def broadcast(self, position: dict):
         message = json.dumps({k: v for k, v in position.items() if k not in ("tenant_id", "company")})
         # iterate over copy to avoid modification during iteration issues
@@ -64,6 +74,12 @@ async def authenticate(websocket: WebSocket):
         return None
     if payload.get("tv", 0) != (user.token_version or 0):
         return None
+    if user.tenant_id != 1 and user.tenant is not None:
+        if getattr(user.tenant, "is_frozen", False):
+            return None
+        from app.services.reseller_enforcement import grace_info, is_recurring_tenant
+        if is_recurring_tenant(user.tenant) and grace_info(user.tenant)["overdue_past_grace"]:
+            return None
     return Viewer(user, user.tenant.name if user.tenant else None)
 
 async def ws_listener(websocket: WebSocket):

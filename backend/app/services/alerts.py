@@ -1,6 +1,6 @@
 from sqlalchemy.orm import Session
 from sqlalchemy import select, update, func
-from app.models import Rule, Alert, Device, User, Geofence, Position
+from app.models import Rule, Alert, Device, User, Geofence, Position, Tenant
 from app.services.email import send_email
 from app.services.sms import SMSService
 from app.db import AsyncSessionLocal
@@ -59,6 +59,14 @@ class AlertService:
         device = res.scalars().first()
         if not device:
             return
+
+        # Billing freeze: pause automated alerts, geofence triggers & WhatsApp notifications
+        if device.tenant_id and device.tenant_id != 1:
+            t_frozen = (
+                await db.execute(select(Tenant.is_frozen).where(Tenant.id == device.tenant_id))
+            ).scalar()
+            if t_frozen:
+                return
 
         # 2. Fetch active rules for this tenant (either specific to this device or global)
         rule_res = await db.execute(

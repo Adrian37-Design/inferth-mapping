@@ -93,6 +93,8 @@ async def run_migrations_and_branding():
                     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS subscription_status VARCHAR DEFAULT 'active'",
                     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR DEFAULT 'Monthly'",
                     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS next_billing_date TIMESTAMP WITH TIME ZONE DEFAULT NULL",
+                    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS is_frozen BOOLEAN NOT NULL DEFAULT FALSE",
+                    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS frozen_since TIMESTAMP WITH TIME ZONE DEFAULT NULL",
                     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS features JSON DEFAULT '{\"reports\": false, \"advanced_rules\": false, \"geofencing\": true}'",
                     # Tenant-aware GPS retention: NULL derives from plan, set explicitly for Enterprise
                     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS retention_days INTEGER DEFAULT NULL",
@@ -354,6 +356,17 @@ async def run_migrations_and_branding():
                     print(f"SUCCESS: Created admin ***REMOVED*** (Tenant: {tenant.name})")
 
                 # SET READY AGAIN just in case
+                try:
+                    from app.services.reseller_enforcement import run_billing_enforcement
+                    enf = await run_billing_enforcement(db)
+                    print(
+                        f"[BillingEnforcement Boot] checked={enf['checked']} "
+                        f"bootstrapped={enf['bootstrapped']} grace={enf['in_grace']} "
+                        f"frozen={enf['frozen']} unfrozen={enf['unfrozen']}"
+                    )
+                except Exception as e:
+                    print(f"BillingEnforcement boot warning: {e}")
+
                 app.state.db_ready = True
             except Exception as e:
                 print(f"Initialization core error: {e}")
@@ -451,6 +464,25 @@ async def _reseller_monthly_invoicing_loop():
             await asyncio.sleep(3600)
 
 
+async def _reseller_enforcement_loop():
+    """Billing enforcement: freeze overdue tenants >3 days past due; runs hourly."""
+    await asyncio.sleep(1800)  # Boot pass already ran; check hourly thereafter
+    while True:
+        try:
+            from app.db import AsyncSessionLocal
+            from app.services.reseller_enforcement import run_billing_enforcement
+            async with AsyncSessionLocal() as db:
+                summary = await run_billing_enforcement(db)
+                print(
+                    f"[BillingEnforcement] checked={summary['checked']} "
+                    f"frozen={summary['frozen']} unfrozen={summary['unfrozen']} "
+                    f"grace={summary.get('in_grace', 0)} bootstrapped={summary['bootstrapped']}"
+                )
+        except Exception as exc:
+            print(f"[BillingEnforcement] Loop error: {exc}")
+        await asyncio.sleep(3600)  # Re-run every hour
+
+
 async def _whatsapp_keepalive_loop():
     """
     WhatsApp keepalive loop (every 2 minutes):
@@ -538,6 +570,7 @@ async def startup_event():
     asyncio.create_task(run_migrations_and_branding())
     asyncio.create_task(_whatsapp_keepalive_loop())
     asyncio.create_task(_reseller_monthly_invoicing_loop())
+    asyncio.create_task(_reseller_enforcement_loop())
     if os.getenv("USAGE_BILLING", "true").strip().lower() != "false":
         asyncio.create_task(_usage_settlement_loop())
     if os.getenv("RETENTION_ENABLED", "false").strip().lower() == "true" and os.getenv("RETENTION_SCHEDULER", "true").strip().lower() == "true":

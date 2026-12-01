@@ -43,6 +43,21 @@ class AuthManager {
                     window.applySubscriptionGate();
                     if (typeof loadBillingData === 'function') loadBillingData();
                 }
+                const sub = u && u.subscription;
+                if (sub && sub.is_frozen) {
+                    if (typeof window._showFrozenAccountBanner === 'function') {
+                        window._showFrozenAccountBanner(
+                            'Your company account is suspended due to an overdue payment past the 3-day grace period.',
+                            sub
+                        );
+                    }
+                } else if (sub && sub.in_grace_period) {
+                    if (typeof window._showGracePeriodBanner === 'function') {
+                        window._showGracePeriodBanner(sub);
+                    }
+                } else if (typeof window._clearFrozenAccountBanner === 'function') {
+                    window._clearFrozenAccountBanner();
+                }
             }).catch(() => {});
         }
     }
@@ -531,6 +546,20 @@ class AuthManager {
                 console.warn('fetchAPI: 401 received for', url);
             }
             throw new Error('Unauthorized');
+        }
+
+        // 402 Payment Required → account frozen due to overdue payment
+        if (response.status === 402) {
+            let detail = 'Account suspended: overdue payment past the 3-day grace period.';
+            try {
+                const body = await response.clone().json();
+                if (body && body.detail) detail = body.detail;
+            } catch (_) {}
+            if (typeof window._showFrozenAccountBanner === 'function') {
+                const sub = this.user && this.user.subscription;
+                window._showFrozenAccountBanner(detail, sub);
+            }
+            throw new Error('AccountFrozen');
         }
 
         return response;

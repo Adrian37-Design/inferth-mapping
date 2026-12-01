@@ -257,13 +257,15 @@ async def get_tenants(
     try:
         # The company that hosts the platform administrator is the operator's own
         # account, not a customer company: it is never listed as a company.
-        query = text("SELECT id, name, logo_url, primary_color, secondary_color, navbar_bg, navbar_text_color, plan, subscription_status, billing_cycle FROM tenants WHERE id NOT IN (SELECT tenant_id FROM users WHERE role = 'super_admin' AND tenant_id IS NOT NULL) ORDER BY id ASC")
+        query = text("SELECT id, name, logo_url, primary_color, secondary_color, navbar_bg, navbar_text_color, plan, subscription_status, billing_cycle, next_billing_date, is_frozen, frozen_since FROM tenants WHERE id NOT IN (SELECT tenant_id FROM users WHERE role = 'super_admin' AND tenant_id IS NOT NULL) ORDER BY id ASC")
         result = await asyncio.wait_for(db.execute(query), timeout=5)
         tenants = result.mappings().all()
         
         formatted = []
         for t in tenants:
             theme = resolve_tenant_theme(t)
+            nbd = t.get("next_billing_date")
+            fs = t.get("frozen_since")
             formatted.append({
                 "id": t["id"],
                 "name": t["name"],
@@ -275,7 +277,10 @@ async def get_tenants(
                 "navbar_text_color": theme["navbar_text"],
                 "plan": t["plan"] or "Basic",
                 "subscription_status": t["subscription_status"] or "active",
-                "billing_cycle": t["billing_cycle"] or "Monthly"
+                "billing_cycle": t["billing_cycle"] or "Monthly",
+                "next_billing_date": nbd.isoformat() if nbd else None,
+                "is_frozen": bool(t.get("is_frozen")),
+                "frozen_since": fs.isoformat() if fs else None,
             })
 
         if current_user and not is_platform_admin(current_user):
@@ -460,6 +465,39 @@ def _build_full_token_payload(user: User) -> dict:
         "tv": user.token_version or 0
     }
 
+def _subscription_payload(tenant: Optional[Tenant]) -> dict:
+    if not tenant:
+        return {
+            "plan": "Basic",
+            "status": "active",
+            "cycle": "Monthly",
+            "next_billing": None,
+            "is_frozen": False,
+            "frozen_since": None,
+            "grace_days": 3,
+            "grace_expires_at": None,
+            "in_grace_period": False,
+            "features": {"reports": False, "advanced_rules": False, "geofencing": True},
+        }
+    from app.services.reseller_enforcement import grace_info, is_recurring_tenant
+    g = grace_info(tenant)
+    recurring = is_recurring_tenant(tenant)
+    frozen = bool(getattr(tenant, "is_frozen", False)) and tenant.id != 1
+    frozen_since = getattr(tenant, "frozen_since", None)
+    return {
+        "plan": tenant.plan,
+        "status": tenant.subscription_status,
+        "cycle": tenant.billing_cycle,
+        "next_billing": tenant.next_billing_date.isoformat() if tenant.next_billing_date else None,
+        "is_frozen": frozen,
+        "frozen_since": frozen_since.isoformat() if frozen_since else None,
+        "grace_days": g["grace_days"],
+        "grace_expires_at": g["grace_expires_at"].isoformat() if g["grace_expires_at"] else None,
+        "in_grace_period": bool(recurring and not frozen and g["in_grace_period"]),
+        "features": tenant.features or {"reports": False, "advanced_rules": False, "geofencing": True},
+    }
+
+
 def _build_user_response(user: User) -> dict:
     return {
         "id": user.id,
@@ -471,13 +509,7 @@ def _build_user_response(user: User) -> dict:
         "is_platform_admin": is_platform_admin(user),
         "last_login": user.last_login,
         "theme": resolve_tenant_theme(user.tenant),
-        "subscription": {
-            "plan": user.tenant.plan if user.tenant else "Basic",
-            "status": user.tenant.subscription_status if user.tenant else "active",
-            "cycle": user.tenant.billing_cycle if user.tenant else "Monthly",
-            "next_billing": user.tenant.next_billing_date.isoformat() if user.tenant and user.tenant.next_billing_date else None,
-            "features": user.tenant.features if user.tenant else {"reports": False, "advanced_rules": False, "geofencing": True}
-        }
+        "subscription": _subscription_payload(user.tenant),
     }
 
 @router.post("/login")
@@ -797,13 +829,7 @@ async def get_me(current_user: User = Depends(get_current_user)):
         "is_platform_admin": is_platform_admin(current_user),
         "theme": resolve_tenant_theme(current_user.tenant),
         "accessible_assets": current_user.accessible_assets or ["*"],
-        "subscription": {
-            "plan": current_user.tenant.plan if current_user.tenant else "Basic",
-            "status": current_user.tenant.subscription_status if current_user.tenant else "active",
-            "cycle": current_user.tenant.billing_cycle if current_user.tenant else "Monthly",
-            "next_billing": current_user.tenant.next_billing_date.isoformat() if current_user.tenant and current_user.tenant.next_billing_date else None,
-            "features": current_user.tenant.features if current_user.tenant else {"reports": False, "advanced_rules": False, "geofencing": True}
-        }
+        "subscription": _subscription_payload(current_user.tenant),
     }
 
 

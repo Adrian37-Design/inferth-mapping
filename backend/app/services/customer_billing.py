@@ -239,6 +239,30 @@ async def allocate_to_invoice(
     if cash(total - paid) <= PAID_EPSILON:
         invoice.status = "paid"
         invoice.paid_at = invoice.paid_at or dt.datetime.now(dt.timezone.utc)
+        # Unfreeze the customer company if no other invoice remains past 3-day grace
+        from app.services.reseller_enforcement import GRACE_DAYS, unfreeze_tenant_on_payment
+        today = ub.billing_day()
+        other_open = (
+            await db.execute(
+                select(CustomerInvoice).where(
+                    CustomerInvoice.tenant_id == invoice.tenant_id,
+                    CustomerInvoice.id != invoice.id,
+                    CustomerInvoice.due_date.is_not(None),
+                    CustomerInvoice.status.notin_(("paid", "cancelled", "voided", "refunded")),
+                )
+            )
+        ).scalars().all()
+        still_overdue = any(
+            invoice_outstanding(other) > PAID_EPSILON
+            and today > other.due_date + dt.timedelta(days=GRACE_DAYS)
+            for other in other_open
+        )
+        if not still_overdue:
+            customer_tenant = (
+                await db.execute(select(Tenant).where(Tenant.id == invoice.tenant_id))
+            ).scalars().first()
+            if customer_tenant:
+                unfreeze_tenant_on_payment(customer_tenant)
     else:
         invoice.status = "partially_paid"
 
