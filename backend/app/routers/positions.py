@@ -505,11 +505,18 @@ async def match_device_trip(
         raise HTTPException(400, "Invalid trip window")
 
     rows = await _route_rows(device_id, start_dt, end_dt, db)
-    points = [
-        {"lat": r.latitude, "lng": r.longitude, "t": r.timestamp.timestamp()}
-        for r in rows
-        if r.timestamp is not None and not _is_coarse_sats(r.sats)
-    ]
+    points = []
+    for r in rows:
+        if r.timestamp is None or _is_coarse_sats(r.sats):
+            continue
+        pt = {"lat": r.latitude, "lng": r.longitude, "t": r.timestamp.timestamp()}
+        if points:
+            prev = points[-1]
+            km = haversine_distance_km(prev["lat"], prev["lng"], pt["lat"], pt["lng"])
+            dt = pt["t"] - prev["t"]
+            if dt > 0 and km > 0.3 and (km / (dt / 3600.0)) > 160.0:
+                continue  # drop impossible multipath jump just like analyze_track
+        points.append(pt)
     # Never road-match across a data gap: the matcher would invent a road
     # between two fixes the vehicle did not drive between, and the client draws
     # that invented road as a long straight line across the country.
@@ -622,6 +629,10 @@ async def get_device_route(
         }
         if with_break and q.get("break"):
             item["break"] = True
+        if q.get("stitched"):
+            item["stitched"] = True
+        if q.get("stitched_end"):
+            item["stitched_end"] = True
         return item
 
     def _compact_points(pts):

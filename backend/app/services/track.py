@@ -345,12 +345,13 @@ def _segments(chain, moving, validated):
             prev_pt = segments[s_idx - 1]["points"][-1]
             cur_pt = seg["points"][0]
             if (prev_pt["lat"] != cur_pt["lat"] or prev_pt["lng"] != cur_pt["lng"]) and \
-               haversine_distance_km(prev_pt["lat"], prev_pt["lng"], cur_pt["lat"], cur_pt["lng"]) <= 2.0:
+               haversine_distance_km(prev_pt["lat"], prev_pt["lng"], cur_pt["lat"], cur_pt["lng"]) <= TRACK_SILENT_JUMP_KM:
                 seg["points"].insert(0, {
                     "lat": prev_pt["lat"],
                     "lng": prev_pt["lng"],
                     "timestamp": prev_pt["timestamp"],
                     "speed": 0.0,
+                    "stitched": True,
                 })
         if s_idx + 1 < len(segments) and segments[s_idx + 1]["kind"] == "stop" and segments[s_idx + 1]["points"]:
             next_first_idx = merged[s_idx + 1]["idx"][0]
@@ -358,12 +359,13 @@ def _segments(chain, moving, validated):
                 next_pt = segments[s_idx + 1]["points"][0]
                 cur_end = seg["points"][-1]
                 if (next_pt["lat"] != cur_end["lat"] or next_pt["lng"] != cur_end["lng"]) and \
-                   haversine_distance_km(cur_end["lat"], cur_end["lng"], next_pt["lat"], next_pt["lng"]) <= 0.5:
+                   haversine_distance_km(cur_end["lat"], cur_end["lng"], next_pt["lat"], next_pt["lng"]) <= TRACK_SILENT_JUMP_KM:
                     seg["points"].append({
                         "lat": next_pt["lat"],
                         "lng": next_pt["lng"],
                         "timestamp": next_pt["timestamp"],
                         "speed": 0.0,
+                        "stitched_end": True,
                     })
     return segments
 

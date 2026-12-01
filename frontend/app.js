@@ -6963,21 +6963,23 @@ function updateHistorySummaryStrip(distKm, tripsCount, stopsCount, maxSpeed) {
 // matching engine is unavailable — callers then use the local fallback.
 const _tripMatchCache = new Map();
 async function matchTripSegments(id, item) {
-    const real = item.points.filter(p => !p.stitched && !p.stitchedEnd);
-    if (real.length < 2) return null;
-    const first = real[0], last = real[real.length - 1];
+    const real = item.points.filter(p => !p.stitched && !p.stitchedEnd && !p.stitched_end);
+    const src = real.length >= 1 ? real : item.points;
+    if (src.length === 0 || item.points.length < 2) return null;
+    const first = src[0], last = src[src.length - 1];
     const startIso = parseTimestamp(first.timestamp).toISOString();
     const endIso = parseTimestamp(last.timestamp).toISOString();
     let before = null;
     const anchor = item.points[0];
-    if (anchor && anchor.stitched && haversineDistanceKm(anchor.lat, anchor.lng, first.lat, first.lng) >= 0.015) {
+    if (anchor && (anchor.stitched || anchor !== first) && haversineDistanceKm(anchor.lat, anchor.lng, first.lat, first.lng) >= 0.002) {
         before = [anchor.lat, anchor.lng];
     }
     let after = null;
     const tail = item.points[item.points.length - 1];
-    if (tail && tail.stitchedEnd && haversineDistanceKm(last.lat, last.lng, tail.lat, tail.lng) >= 0.015) {
+    if (tail && (tail.stitchedEnd || tail.stitched_end || tail !== last) && haversineDistanceKm(last.lat, last.lng, tail.lat, tail.lng) >= 0.002) {
         after = [tail.lat, tail.lng];
     }
+    if (src.length < 2 && !before && !after) return null;
     const key = `${id}|${startIso}|${endIso}|${before ? before.join(',') : ''}|${after ? after.join(',') : ''}`;
     if (_tripMatchCache.has(key)) return _tripMatchCache.get(key);
     try {
@@ -7062,9 +7064,23 @@ async function buildMatchedTripSegments(id, trips, isCurrent) {
         const matchedKm = matched ? routeSegmentsKm(matched) : 0;
         const plausible = matched && matched.length >= 1 && matchedKm > 0
             && (traceKm <= 0.1 || (matchedKm >= 0.65 * traceKm && matchedKm <= Math.max(3.0 * traceKm, traceKm + 1.0)));
-        segs.push(...(plausible ? matched : trace));
+        if (plausible) {
+            const firstPt = t.points[0];
+            const lastPt = t.points[t.points.length - 1];
+            if (firstPt && haversineDistanceKm(firstPt.lat, firstPt.lng, matched[0][0][0], matched[0][0][1]) > 0.002) {
+                matched[0].unshift([firstPt.lat, firstPt.lng]);
+            }
+            const tailSeg = matched[matched.length - 1];
+            const tailEnd = tailSeg[tailSeg.length - 1];
+            if (lastPt && haversineDistanceKm(tailEnd[0], tailEnd[1], lastPt.lat, lastPt.lng) > 0.002) {
+                tailSeg.push([lastPt.lat, lastPt.lng]);
+            }
+            segs.push(...matched);
+        } else {
+            segs.push(...trace);
+        }
     });
-    return mergeNearbySegments(segs, 0.08);
+    return mergeNearbySegments(segs, 0.15);
 }
 
 // Total driven length of a list of [lat,lng] segments, in km.
@@ -7187,7 +7203,15 @@ async function roadifyStraightChords(segments, isCurrent = () => true) {
         if (!plan) return;
         if (plan.whole) {
             if (plan.whole.res) {
-                out.push(plan.whole.res);
+                const line = plan.whole.res.slice();
+                if (haversineDistanceKm(plan.whole.a[0], plan.whole.a[1], line[0][0], line[0][1]) > 0.002) {
+                    line.unshift(plan.whole.a);
+                }
+                const endPt = line[line.length - 1];
+                if (haversineDistanceKm(endPt[0], endPt[1], plan.whole.b[0], plan.whole.b[1]) > 0.002) {
+                    line.push(plan.whole.b);
+                }
+                out.push(line);
                 return;
             }
             out.push([plan.whole.a, plan.whole.b]);
@@ -7196,14 +7220,125 @@ async function roadifyStraightChords(segments, isCurrent = () => true) {
         const line = [plan.first];
         plan.pairs.forEach(step => {
             if (step.job) {
-                if (step.job.res) line.push(...step.job.res.slice(1));
-                else line.push(step.fallback);
+                if (step.job.res) {
+                    line.push(...step.job.res.slice(1));
+                    const endPt = line[line.length - 1];
+                    if (haversineDistanceKm(endPt[0], endPt[1], step.fallback[0], step.fallback[1]) > 0.002) {
+                        line.push(step.fallback);
+                    }
+                } else {
+                    line.push(step.fallback);
+                }
             } else {
                 line.push(step.point);
             }
         });
         out.push(line);
     });
+    return out;
+}
+
+function _nearestTraceIndex(traceCoords, target) {
+    let bestIdx = 0;
+    let bestKm = Infinity;
+    for (let i = 0; i < traceCoords.length; i++) {
+        const d = haversineDistanceKm(traceCoords[i][0], traceCoords[i][1], target[0], target[1]);
+        if (d < bestKm) {
+            bestKm = d;
+            bestIdx = i;
+        }
+    }
+    return { idx: bestIdx, km: bestKm };
+}
+
+async function _bridgeTraceBoundary(anchorCoord, tracePiece, isStart, roadSnapWorthwhile, isCurrent) {
+    const target = isStart ? tracePiece[0] : tracePiece[tracePiece.length - 1];
+    const directKm = haversineDistanceKm(target[0], target[1], anchorCoord[0], anchorCoord[1]);
+    if (directKm <= 0.002 || directKm > 2.0) return [];
+    const { idx, km } = _nearestTraceIndex(tracePiece, anchorCoord);
+    let rawBridge;
+    if (isStart) {
+        rawBridge = (km <= 0.3 && idx > 0) ? [...tracePiece.slice(0, idx + 1), anchorCoord] : [target, anchorCoord];
+    } else {
+        rawBridge = (km <= 0.3 && idx < tracePiece.length - 1) ? [anchorCoord, ...tracePiece.slice(idx + 1)] : [anchorCoord, target];
+    }
+    if (roadSnapWorthwhile && rawBridge.length >= 2) {
+        const snapped = await roadifyStraightChords([rawBridge], isCurrent);
+        if (!isCurrent()) return [];
+        if (snapped && snapped[0] && snapped[0].length >= 2) rawBridge = snapped[0];
+    }
+    if (isStart) {
+        if (haversineDistanceKm(target[0], target[1], rawBridge[0][0], rawBridge[0][1]) > 0.002) rawBridge.unshift(target);
+        return rawBridge.slice(0, -1);
+    }
+    const endPt = rawBridge[rawBridge.length - 1];
+    if (haversineDistanceKm(endPt[0], endPt[1], target[0], target[1]) > 0.002) rawBridge.push(target);
+    return rawBridge.slice(1);
+}
+
+function _findSharedTrace(traceSegments, a, b) {
+    for (const seg of traceSegments) {
+        if (!Array.isArray(seg) || seg.length < 2) continue;
+        const aHit = _nearestTraceIndex(seg, a);
+        const bHit = _nearestTraceIndex(seg, b);
+        if (aHit.km <= 0.4 && bHit.km <= 0.4) return { seg, aHit, bHit };
+    }
+    return null;
+}
+
+async function ensureTraceEndpointsConnected(segments, traceSegments, roadSnapWorthwhile, isCurrent = () => true) {
+    const valid = (Array.isArray(segments) ? segments : []).filter(s => Array.isArray(s) && s.length > 0);
+    if (valid.length === 0) return Array.isArray(traceSegments) ? traceSegments : [];
+    if (!Array.isArray(traceSegments) || traceSegments.length === 0) return valid;
+
+    let out = valid.map(s => s.slice());
+    if (out.length > 1) {
+        const joined = [out[0]];
+        for (let k = 1; k < out.length; k++) {
+            const open = joined[joined.length - 1];
+            const prevEnd = open[open.length - 1];
+            const nextSeg = out[k];
+            const nextStart = nextSeg[0];
+            const gapKm = haversineDistanceKm(prevEnd[0], prevEnd[1], nextStart[0], nextStart[1]);
+            const shared = traceSegments.length === 1 && traceSegments[0].length >= 2
+                ? { seg: traceSegments[0], aHit: _nearestTraceIndex(traceSegments[0], prevEnd), bHit: _nearestTraceIndex(traceSegments[0], nextStart) }
+                : _findSharedTrace(traceSegments, prevEnd, nextStart);
+            if (shared && gapKm <= 2.0) {
+                if (gapKm > 0.04 && roadSnapWorthwhile) {
+                    const road = await _cachedOsrmLeg(prevEnd, nextStart);
+                    if (!isCurrent()) return out;
+                    if (road && road.length >= 2) {
+                        const skipStart = haversineDistanceKm(prevEnd[0], prevEnd[1], road[0][0], road[0][1]) < 0.005 ? 1 : 0;
+                        open.push(...road.slice(skipStart));
+                        const skipNext = haversineDistanceKm(road[road.length - 1][0], road[road.length - 1][1], nextStart[0], nextStart[1]) < 0.005 ? 1 : 0;
+                        open.push(...nextSeg.slice(skipNext));
+                        continue;
+                    }
+                }
+                if (shared.bHit.idx > shared.aHit.idx + 1) {
+                    open.push(...shared.seg.slice(shared.aHit.idx + 1, shared.bHit.idx));
+                }
+                open.push(...nextSeg.slice(gapKm < 0.005 ? 1 : 0));
+            } else {
+                joined.push(nextSeg);
+            }
+        }
+        out = joined;
+    }
+
+    const firstTrace = traceSegments[0];
+    if (firstTrace && firstTrace.length >= 1) {
+        const prefix = await _bridgeTraceBoundary(out[0][0], firstTrace, true, roadSnapWorthwhile, isCurrent);
+        if (!isCurrent()) return out;
+        if (prefix.length) out[0] = [...prefix, ...out[0]];
+    }
+    const lastTrace = traceSegments[traceSegments.length - 1];
+    if (lastTrace && lastTrace.length >= 1) {
+        const lastSeg = out[out.length - 1];
+        const suffix = await _bridgeTraceBoundary(lastSeg[lastSeg.length - 1], lastTrace, false, roadSnapWorthwhile, isCurrent);
+        if (!isCurrent()) return out;
+        if (suffix.length) lastSeg.push(...suffix);
+    }
     return out;
 }
 
@@ -7264,7 +7399,7 @@ async function renderAndPrepareRouteOnMap(id, inputPoints, autoPlay = false, opt
             if (!isCurrent()) return null;
             rawSnapped = (osrmRes && Array.isArray(osrmRes.segments) && osrmRes.segments.length) ? osrmRes.segments : null;
         }
-        const snappedSegments = rawSnapped ? mergeNearbySegments(rawSnapped, 0.08) : null;
+        const snappedSegments = rawSnapped ? mergeNearbySegments(rawSnapped, 0.15) : null;
         if (snappedSegments && !matched && routeSegmentsKm(snappedSegments) < 0.55 * routeSegmentsKm(traceSegments)) {
             return [];
         }
@@ -7273,6 +7408,8 @@ async function renderAndPrepareRouteOnMap(id, inputPoints, autoPlay = false, opt
             drawSegments = await roadifyStraightChords(drawSegments, isCurrent);
             if (!isCurrent()) return null;
         }
+        drawSegments = await ensureTraceEndpointsConnected(drawSegments, traceSegments, roadSnapWorthwhile, isCurrent);
+        if (!isCurrent()) return null;
         if (drawSegments && drawSegments.length) {
             if (_preparedRouteCache.size > 80) _preparedRouteCache.clear();
             _preparedRouteCache.set(cacheKey, drawSegments);
@@ -7512,6 +7649,8 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
                         lng: p.lng,
                         timestamp: p.timestamp,
                         speed: spd,
+                        stitched: Boolean(p.stitched),
+                        stitchedEnd: Boolean(p.stitched_end || p.stitchedEnd),
                         _serverCleaned: true,
                         _effectiveSpeed: spd,
                         _validatedSpeed: spd
@@ -7778,7 +7917,7 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
             if (curr.type === 'trip' && nextRaw && nextRaw.type === 'stop') {
                 const destAnchor = { lat: nextRaw.lat, lng: nextRaw.lng };
                 const endJumpKm = haversineDistanceKm(curr.end.lat, curr.end.lng, destAnchor.lat, destAnchor.lng);
-                if (endJumpKm >= 0.015 && endJumpKm <= 1.0) {
+                if (endJumpKm >= 0.015 && endJumpKm <= 2.0) {
                     const destPt = { lat: destAnchor.lat, lng: destAnchor.lng, timestamp: curr.end.timestamp, speed: 0, stitchedEnd: true };
                     curr.points = [...curr.points, destPt];
                     curr.end = destPt;

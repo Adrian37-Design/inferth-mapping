@@ -43,7 +43,7 @@ _UA = {
 _RATE_INTERVAL_S = 1.05
 _rate_lock = asyncio.Lock()
 _last_call = 0.0
-_PARAMS_VERSION = "valhalla-r75-a35-b4000-v4"
+_PARAMS_VERSION = "valhalla-r75-a35-b4000-v5"
 _MAX_TRACE_POINTS = 1400
 _OSRM_MATCH_BASE = "https://router.project-osrm.org"
 
@@ -289,7 +289,7 @@ async def _trace_attributes(trace):
 
 async def _osrm_route_pair(client: httpx.AsyncClient, a: tuple, b: tuple):
     chord = _haversine_m(a, b)
-    if chord < 40 or chord > 15000:
+    if chord < 25 or chord > 15000:
         return None
     url = f"{_OSRM_MATCH_BASE}/route/v1/driving/{a[1]},{a[0]};{b[1]},{b[0]}?overview=full&geometries=geojson"
     try:
@@ -300,7 +300,8 @@ async def _osrm_route_pair(client: httpx.AsyncClient, a: tuple, b: tuple):
         route = (data.get("routes") or [None])[0] if data.get("code") == "Ok" else None
         coords = (route or {}).get("geometry", {}).get("coordinates") or []
         dist_m = float((route or {}).get("distance") or 0)
-        if len(coords) >= 2 and dist_m <= max(3.0 * chord + 400, 1200):
+        max_detour = max(2.2 * chord + 120, 280) if chord <= 500 else max(3.0 * chord + 400, 1200)
+        if len(coords) >= 2 and dist_m <= max_detour:
             return [(c[1], c[0]) for c in coords]
     except Exception:
         return None
@@ -314,7 +315,7 @@ async def _osrm_match_fallback(trace) -> Optional[dict]:
     # OSRM public demo supports up to ~100 coordinates per request cleanly.
     sub = _thin_trace(trace, max_points=90)
     coords_param = ";".join(f"{p['lng']},{p['lat']}" for p in sub)
-    radiuses = ";".join("45" for _ in sub)
+    radiuses = ";".join("65" for _ in sub)
     timestamps = ";".join(str(int(p["t"])) for p in sub)
     url = (
         f"{_OSRM_MATCH_BASE}/match/v1/driving/{coords_param}"
@@ -360,16 +361,50 @@ async def _osrm_match_fallback(trace) -> Optional[dict]:
 async def _bridge_gap(a: tuple, b: tuple, dt_s: float):
     """Try Valhalla /route first, then OSRM /route, returning road coords if plausible."""
     chord = _haversine_m(a, b)
-    if chord < 50:
+    if chord < 25:
         return None
+    max_detour = max(2.2 * chord + 120, 280) if chord <= 500 else max(2.8 * chord + 400, 1200)
     geo, length = await _route_between(a, b)
-    if geo and length <= max(2.8 * chord + 400, 1200) and (length / max(5.0, dt_s) * 3.6 <= 160):
+    if geo and length <= max_detour and (length / max(5.0, dt_s) * 3.6 <= 160):
         return geo
     async with httpx.AsyncClient(timeout=_TIMEOUT_S, headers=_UA) as client:
         routed = await _osrm_route_pair(client, a, b)
         if routed:
             return routed
     return None
+
+
+async def _ensure_endpoints(line, orig_start, orig_end):
+    """Guarantee that a matched line connects cleanly to exact origin/destination coordinates."""
+    if not line:
+        pts = [p for p in (orig_start, orig_end) if p]
+        return pts
+    out = list(line)
+    if orig_start:
+        d_start = _haversine_m(orig_start, out[0])
+        if d_start >= 45.0:
+            routed = await _bridge_gap(orig_start, out[0], max(10.0, d_start / 12.0))
+            if routed and len(routed) >= 2:
+                prefix = routed[:-1] if _haversine_m(routed[-1], out[0]) < 15.0 else routed
+                out = prefix + out
+        if _haversine_m(orig_start, out[0]) > 2.0:
+            out = [orig_start] + out
+    if orig_end:
+        d_end = _haversine_m(out[-1], orig_end)
+        if d_end >= 45.0:
+            routed = await _bridge_gap(out[-1], orig_end, max(10.0, d_end / 12.0))
+            if routed and len(routed) >= 2:
+                suffix = routed[1:] if _haversine_m(out[-1], routed[0]) < 15.0 else routed
+                out = out + suffix
+        if _haversine_m(out[-1], orig_end) > 2.0:
+            out = out + [orig_end]
+    dedup = [out[0]]
+    for q in out[1:-1]:
+        if _haversine_m(dedup[-1], q) > 0.5:
+            dedup.append(q)
+    if len(out) > 1:
+        dedup.append(out[-1])
+    return dedup
 
 
 async def _assemble(trace, resp):
@@ -510,40 +545,61 @@ async def match_trip_shape(points: Sequence[dict], before=None, after=None) -> O
         trace = trace + [anchor]
     if len(trace) < 2:
         return None
+    orig_start = (trace[0]["lat"], trace[0]["lng"])
+    orig_end = (trace[-1]["lat"], trace[-1]["lng"])
 
     trace = _thin_trace(_drop_local_outliers(_collapse_stationary(trace, radius_m=8.0)))
     if len(trace) < 2:
-        return {"segments": [[(trace[0]["lat"], trace[0]["lng"])]], "matched": False}
+        pts = [orig_start] if _haversine_m(orig_start, orig_end) <= 2.0 else [orig_start, orig_end]
+        return {"segments": [pts], "matched": False}
 
     # For very short 2-3 point trips, direct road routing reliably snaps corners
     # where HMM trace_attributes often returns insufficient edge coverage.
     if len(trace) <= 3:
         routed_short = await _osrm_match_fallback(trace)
-        if routed_short:
+        if routed_short and routed_short.get("segments"):
+            routed_short["segments"][0] = await _ensure_endpoints(
+                routed_short["segments"][0], orig_start, orig_end
+            )
             return routed_short
         p0 = (trace[0]["lat"], trace[0]["lng"])
         p1 = (trace[-1]["lat"], trace[-1]["lng"])
         dt_s = max(10.0, trace[-1]["t"] - trace[0]["t"])
         bridge = await _bridge_gap(p0, p1, dt_s)
         if bridge and len(bridge) >= 2:
+            bridge = await _ensure_endpoints(bridge, orig_start, orig_end)
             return {"segments": [bridge], "matched": True, "notes": ["short-bridge"], "engine": "osrm"}
 
     resp = await _trace_attributes(trace)
     if not resp or "shape" not in resp or not resp.get("edges"):
-        return await _osrm_match_fallback(trace)
+        osrm_res = await _osrm_match_fallback(trace)
+        if osrm_res and osrm_res.get("segments"):
+            osrm_res["segments"][0] = await _ensure_endpoints(
+                osrm_res["segments"][0], orig_start, orig_end
+            )
+        return osrm_res
 
     try:
         line, notes = await _assemble(trace, resp)
     except (KeyError, IndexError, TypeError, ValueError):
-        return await _osrm_match_fallback(trace)
+        osrm_res = await _osrm_match_fallback(trace)
+        if osrm_res and osrm_res.get("segments"):
+            osrm_res["segments"][0] = await _ensure_endpoints(
+                osrm_res["segments"][0], orig_start, orig_end
+            )
+        return osrm_res
 
     fixes = [(p["lat"], p["lng"]) for p in trace]
     line = _remove_spurs(line, fixes)
     any_matched = any(mp.get("type") != "unmatched" and "edge_index" in mp for mp in resp["matched_points"])
     if not any_matched:
         osrm_res = await _osrm_match_fallback(trace)
-        if osrm_res:
+        if osrm_res and osrm_res.get("segments"):
+            osrm_res["segments"][0] = await _ensure_endpoints(
+                osrm_res["segments"][0], orig_start, orig_end
+            )
             return osrm_res
+    line = await _ensure_endpoints(line, orig_start, orig_end)
     return {"segments": [line], "matched": bool(any_matched), "notes": notes, "engine": "valhalla"}
 
 
