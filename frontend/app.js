@@ -5767,11 +5767,20 @@ function splitIntoTravelPieces(points) {
     let i = 0;
     while (i < points.length) {
         const p = points[i];
-        if (p.stitched) { endPiece(); i++; continue; }
         let j = i + 1;
-        while (j < points.length && !points[j].stitched && haversineDistanceKm(p.lat, p.lng, points[j].lat, points[j].lng) < ROUTE_PARK_KM) j++;
+        while (j < points.length && haversineDistanceKm(p.lat, p.lng, points[j].lat, points[j].lng) < ROUTE_PARK_KM) j++;
         const parkedMinutes = Math.abs(parseTimestamp(points[j - 1].timestamp) - parseTimestamp(p.timestamp)) / 60000;
-        if (j - i >= 5 || (j - i >= 2 && parkedMinutes >= 1)) { endPiece(); i = j; continue; }
+        if (j - i >= 5 || (j - i >= 2 && parkedMinutes >= 1)) {
+            if (piece.length && !trackGapBetween(piece[piece.length - 1], p)) {
+                piece.push(p); // connect arriving piece to the exact parking spot
+            }
+            endPiece();
+            if (j < points.length && !trackGapBetween(points[j - 1], points[j])) {
+                piece.push(points[j - 1]); // seed departing piece from the parking spot
+            }
+            i = j;
+            continue;
+        }
         if (piece.length && (trackGapBetween(piece[piece.length - 1], p) ||
             Math.abs(parseTimestamp(p.timestamp) - parseTimestamp(piece[piece.length - 1].timestamp)) / 60000 > ROUTE_GAP_MINUTES)) endPiece();
         piece.push(p);
@@ -6006,9 +6015,9 @@ function splitTraceAtGaps(points, densify = false) {
     let prev = null;
     (Array.isArray(points) ? points : []).forEach(p => {
         if (!p || typeof p.lat !== 'number' || typeof p.lng !== 'number') return;
-        // A stitched origin is a synthesised join between two sessions, not a
-        // recorded fix: start a fresh piece rather than draw through it.
-        if (p.stitched) { flush(); prev = null; return; }
+        // Boundary anchors (stitched/stitchedEnd <= 1.5 km) deliberately bridge
+        // a stop and its trip so the drawn line never leaves a gap before the
+        // Start/Destination marker; only true track gaps split the line.
         if (!prev) { run.push([p.lat, p.lng]); prev = p; return; }
         if (trackGapBetween(prev, p)) flush();
         run.push([p.lat, p.lng]);
@@ -6954,20 +6963,25 @@ function updateHistorySummaryStrip(distKm, tripsCount, stopsCount, maxSpeed) {
 // matching engine is unavailable — callers then use the local fallback.
 const _tripMatchCache = new Map();
 async function matchTripSegments(id, item) {
-    const real = item.points.filter(p => !p.stitched);
-    if (real.length < 3) return null;
+    const real = item.points.filter(p => !p.stitched && !p.stitchedEnd);
+    if (real.length < 2) return null;
     const first = real[0], last = real[real.length - 1];
     const startIso = parseTimestamp(first.timestamp).toISOString();
     const endIso = parseTimestamp(last.timestamp).toISOString();
     let before = null;
     const anchor = item.points[0];
-    if (anchor && anchor.stitched && haversineDistanceKm(anchor.lat, anchor.lng, first.lat, first.lng) >= 0.05) {
+    if (anchor && anchor.stitched && haversineDistanceKm(anchor.lat, anchor.lng, first.lat, first.lng) >= 0.015) {
         before = [anchor.lat, anchor.lng];
     }
-    const key = `${id}|${startIso}|${endIso}|${before ? before.join(',') : ''}`;
+    let after = null;
+    const tail = item.points[item.points.length - 1];
+    if (tail && tail.stitchedEnd && haversineDistanceKm(last.lat, last.lng, tail.lat, tail.lng) >= 0.015) {
+        after = [tail.lat, tail.lng];
+    }
+    const key = `${id}|${startIso}|${endIso}|${before ? before.join(',') : ''}|${after ? after.join(',') : ''}`;
     if (_tripMatchCache.has(key)) return _tripMatchCache.get(key);
     try {
-        const body = JSON.stringify({ start: startIso, end: endIso, before });
+        const body = JSON.stringify({ start: startIso, end: endIso, before, after });
         const response = (window.AuthManager && typeof window.AuthManager.fetchAPI === 'function')
             ? await window.AuthManager.fetchAPI(`/positions/match/${id}`, {
                 method: 'POST',
@@ -7069,7 +7083,7 @@ function routeSegmentsKm(segments) {
 // between its two ends, so a short trip follows the road instead of cutting
 // across the blocks. Road-matched geometry is dense enough that nothing here
 // fires for it, and the call budget keeps a month view from flooding OSRM.
-const ROADIFY_MIN_CHORD_KM = 0.06;
+const ROADIFY_MIN_CHORD_KM = 0.04;
 const ROADIFY_MAX_CHORD_KM = 15.0;
 const ROADIFY_MAX_CALLS = 30;
 const STRAIGHT_TRACE_MIN_KM = 0.12;
@@ -7750,15 +7764,24 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
                 const lastItem = consolidatedTimeline[consolidatedTimeline.length - 1];
                 const anchorPt = lastItem.type === 'stop' ? { lat: lastItem.lat, lng: lastItem.lng } : lastItem.end;
                 if (curr.type === 'trip' && anchorPt) {
-                    // Only join nearby points: a 30 km "stitch" drew a straight
-                    // false track across the city wherever a gap in the data
-                    // left the next session's origin far from the last stop.
                     const jumpKm = haversineDistanceKm(anchorPt.lat, anchorPt.lng, curr.start.lat, curr.start.lng);
-                    if (jumpKm >= 0.05 && jumpKm <= 1.0) {
+                    if (jumpKm >= 0.015 && jumpKm <= 1.5) {
                         const originPt = { lat: anchorPt.lat, lng: anchorPt.lng, timestamp: curr.start.timestamp, speed: 0, stitched: true };
                         curr.points = [originPt, ...curr.points];
                         curr.start = originPt;
                     }
+                }
+            }
+            // Connect a trip's end directly to the immediately following stop so the
+            // drawn path always reaches the red destination marker cleanly.
+            const nextRaw = mergedStopsTimeline[i + 1];
+            if (curr.type === 'trip' && nextRaw && nextRaw.type === 'stop') {
+                const destAnchor = { lat: nextRaw.lat, lng: nextRaw.lng };
+                const endJumpKm = haversineDistanceKm(curr.end.lat, curr.end.lng, destAnchor.lat, destAnchor.lng);
+                if (endJumpKm >= 0.015 && endJumpKm <= 1.0) {
+                    const destPt = { lat: destAnchor.lat, lng: destAnchor.lng, timestamp: curr.end.timestamp, speed: 0, stitchedEnd: true };
+                    curr.points = [...curr.points, destPt];
+                    curr.end = destPt;
                 }
             }
             consolidatedTimeline.push(curr);

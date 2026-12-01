@@ -334,6 +334,37 @@ def _segments(chain, moving, validated):
                 for i in idx
             ],
         })
+
+    # Ensure every continuous trip touches its adjacent stop coordinates so
+    # tracks on the map never start or stop short of the Green/Red markers.
+    for s_idx, seg in enumerate(segments):
+        if seg["kind"] != "trip" or not seg["points"]:
+            continue
+        first_chain_idx = merged[s_idx]["idx"][0]
+        if s_idx > 0 and not chain[first_chain_idx]["gap"] and segments[s_idx - 1]["points"]:
+            prev_pt = segments[s_idx - 1]["points"][-1]
+            cur_pt = seg["points"][0]
+            if (prev_pt["lat"] != cur_pt["lat"] or prev_pt["lng"] != cur_pt["lng"]) and \
+               haversine_distance_km(prev_pt["lat"], prev_pt["lng"], cur_pt["lat"], cur_pt["lng"]) <= 2.0:
+                seg["points"].insert(0, {
+                    "lat": prev_pt["lat"],
+                    "lng": prev_pt["lng"],
+                    "timestamp": prev_pt["timestamp"],
+                    "speed": 0.0,
+                })
+        if s_idx + 1 < len(segments) and segments[s_idx + 1]["kind"] == "stop" and segments[s_idx + 1]["points"]:
+            next_first_idx = merged[s_idx + 1]["idx"][0]
+            if not chain[next_first_idx]["gap"]:
+                next_pt = segments[s_idx + 1]["points"][0]
+                cur_end = seg["points"][-1]
+                if (next_pt["lat"] != cur_end["lat"] or next_pt["lng"] != cur_end["lng"]) and \
+                   haversine_distance_km(cur_end["lat"], cur_end["lng"], next_pt["lat"], next_pt["lng"]) <= 0.5:
+                    seg["points"].append({
+                        "lat": next_pt["lat"],
+                        "lng": next_pt["lng"],
+                        "timestamp": next_pt["timestamp"],
+                        "speed": 0.0,
+                    })
     return segments
 
 

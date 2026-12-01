@@ -518,11 +518,15 @@ async def match_device_trip(
                          points[i]["t"], points[i]["lat"], points[i]["lng"]):
             return {"segments": [], "matched": False, "engine": "gap"}
 
-    if len(points) < 2:
+    if len(points) < 2 and not (body.before or body.after):
         return {"segments": [], "matched": False, "engine": "none"}
 
-    fingerprint = mapmatch.trip_fingerprint(points, mapmatch.engine_params_version())
-    key = (device_id, start_dt, end_dt)
+    fingerprint = mapmatch.trip_fingerprint(
+        points, mapmatch.engine_params_version(), before=body.before, after=body.after
+    )
+    b_key = tuple(round(float(x), 5) for x in body.before[:2]) if body.before else None
+    a_key = tuple(round(float(x), 5) for x in body.after[:2]) if body.after else None
+    key = (device_id, start_dt, end_dt, b_key, a_key)
 
     cached = await db.execute(
         select(MatchedRoute).where(

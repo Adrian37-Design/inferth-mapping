@@ -43,7 +43,7 @@ _UA = {
 _RATE_INTERVAL_S = 1.05
 _rate_lock = asyncio.Lock()
 _last_call = 0.0
-_PARAMS_VERSION = "valhalla-r75-a35-b4000-v3"
+_PARAMS_VERSION = "valhalla-r75-a35-b4000-v4"
 _MAX_TRACE_POINTS = 1400
 _OSRM_MATCH_BASE = "https://router.project-osrm.org"
 
@@ -511,9 +511,22 @@ async def match_trip_shape(points: Sequence[dict], before=None, after=None) -> O
     if len(trace) < 2:
         return None
 
-    trace = _thin_trace(_drop_local_outliers(_collapse_stationary(trace)))
+    trace = _thin_trace(_drop_local_outliers(_collapse_stationary(trace, radius_m=8.0)))
     if len(trace) < 2:
         return {"segments": [[(trace[0]["lat"], trace[0]["lng"])]], "matched": False}
+
+    # For very short 2-3 point trips, direct road routing reliably snaps corners
+    # where HMM trace_attributes often returns insufficient edge coverage.
+    if len(trace) <= 3:
+        routed_short = await _osrm_match_fallback(trace)
+        if routed_short:
+            return routed_short
+        p0 = (trace[0]["lat"], trace[0]["lng"])
+        p1 = (trace[-1]["lat"], trace[-1]["lng"])
+        dt_s = max(10.0, trace[-1]["t"] - trace[0]["t"])
+        bridge = await _bridge_gap(p0, p1, dt_s)
+        if bridge and len(bridge) >= 2:
+            return {"segments": [bridge], "matched": True, "notes": ["short-bridge"], "engine": "osrm"}
 
     resp = await _trace_attributes(trace)
     if not resp or "shape" not in resp or not resp.get("edges"):
@@ -534,11 +547,17 @@ async def match_trip_shape(points: Sequence[dict], before=None, after=None) -> O
     return {"segments": [line], "matched": bool(any_matched), "notes": notes, "engine": "valhalla"}
 
 
-def trip_fingerprint(points: Sequence[dict], params_version: str) -> str:
-    """Stable fingerprint for a cached match: recompute when the point set or
-    the matching parameters change (e.g. an ongoing trip gained more fixes)."""
+def trip_fingerprint(
+    points: Sequence[dict],
+    params_version: str,
+    before=None,
+    after=None,
+) -> str:
+    """Stable fingerprint for a cached match: recompute when points, anchors, or params change."""
     if not points:
         return "empty"
     h = hashlib.sha256()
-    h.update(f"{params_version}|{len(points)}|{points[0]['t']:.0f}|{points[-1]['t']:.0f}".encode())
+    b_str = f"{before[0]:.5f},{before[1]:.5f}" if before and len(before) >= 2 else ""
+    a_str = f"{after[0]:.5f},{after[1]:.5f}" if after and len(after) >= 2 else ""
+    h.update(f"{params_version}|{len(points)}|{points[0]['t']:.0f}|{points[-1]['t']:.0f}|{b_str}|{a_str}".encode())
     return h.hexdigest()[:32]
