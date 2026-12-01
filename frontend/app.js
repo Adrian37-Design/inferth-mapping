@@ -8077,8 +8077,13 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
                     document.querySelectorAll('#detail-timeline .timeline-item').forEach(el => el.classList.remove('active'));
                     item.classList.add('active');
 
-                    historyMarkers.forEach(m => { try { map.removeLayer(m); } catch (e) {} });
-                    historyMarkers = [];
+                    historyMarkers = historyMarkers.filter(m => {
+                        if (m && m._isStopFocusMarker) {
+                            try { map.removeLayer(m); } catch (e) {}
+                            return false;
+                        }
+                        return true;
+                    });
 
                     const stopMarker = L.circleMarker([itemData.lat, itemData.lng], {
                         radius: 9,
@@ -8089,6 +8094,7 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
                         fillOpacity: 1
                     }).bindPopup(`<b>Parked Duration:</b> ${durText}<br><small>${startFormatted} – ${endFormatted}</small>`).addTo(map);
 
+                    stopMarker._isStopFocusMarker = true;
                     historyMarkers.push(stopMarker);
                     map.flyTo([itemData.lat, itemData.lng], 17);
                     stopMarker.openPopup();
