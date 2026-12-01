@@ -35,7 +35,7 @@ import httpx
 
 from app.config import settings
 
-_TIMEOUT_S = 15.0
+_TIMEOUT_S = 8.0
 _UA = {
     "User-Agent": "InferthMapping/1.0 (+https://www.inferthmapping.co.zw)",
     "X-Client-Id": "inferthmapping.co.zw",
@@ -43,8 +43,9 @@ _UA = {
 _RATE_INTERVAL_S = 1.05
 _rate_lock = asyncio.Lock()
 _last_call = 0.0
-_PARAMS_VERSION = "valhalla-r40-a20-b2500-v1"
+_PARAMS_VERSION = "valhalla-r75-a35-b4000-v2"
 _MAX_TRACE_POINTS = 1400
+_OSRM_MATCH_BASE = "https://router.project-osrm.org"
 
 
 def _base_url() -> Optional[str]:
@@ -261,9 +262,9 @@ async def _trace_attributes(trace):
         "shape_match": "map_snap",
         "use_timestamps": False,
         "trace_options": {
-            "search_radius": 40,
-            "gps_accuracy": 20,
-            "breakage_distance": 2500,
+            "search_radius": 75,
+            "gps_accuracy": 35,
+            "breakage_distance": 4000,
             "turn_penalty_factor": 100,
         },
         "filters": {
@@ -286,6 +287,91 @@ async def _trace_attributes(trace):
     return await _post("/trace_attributes", body)
 
 
+async def _osrm_route_pair(client: httpx.AsyncClient, a: tuple, b: tuple):
+    chord = _haversine_m(a, b)
+    if chord < 40 or chord > 15000:
+        return None
+    url = f"{_OSRM_MATCH_BASE}/route/v1/driving/{a[1]},{a[0]};{b[1]},{b[0]}?overview=full&geometries=geojson"
+    try:
+        resp = await client.get(url)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        route = (data.get("routes") or [None])[0] if data.get("code") == "Ok" else None
+        coords = (route or {}).get("geometry", {}).get("coordinates") or []
+        dist_m = float((route or {}).get("distance") or 0)
+        if len(coords) >= 2 and dist_m <= max(3.0 * chord + 400, 1200):
+            return [(c[1], c[0]) for c in coords]
+    except Exception:
+        return None
+    return None
+
+
+async def _osrm_match_fallback(trace) -> Optional[dict]:
+    """Fallback road matcher using public OSRM /match/v1/driving when Valhalla is unavailable."""
+    if len(trace) < 2:
+        return None
+    # OSRM public demo supports up to ~100 coordinates per request cleanly.
+    sub = _thin_trace(trace, max_points=90)
+    coords_param = ";".join(f"{p['lng']},{p['lat']}" for p in sub)
+    radiuses = ";".join("45" for _ in sub)
+    timestamps = ";".join(str(int(p["t"])) for p in sub)
+    url = (
+        f"{_OSRM_MATCH_BASE}/match/v1/driving/{coords_param}"
+        f"?overview=full&geometries=geojson&gaps=ignore&tidy=true"
+        f"&radiuses={radiuses}&timestamps={timestamps}"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT_S, headers=_UA) as client:
+            resp = await client.get(url)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            if data.get("code") != "Ok":
+                return None
+            matchings = data.get("matchings") or []
+            if not matchings:
+                return None
+            line = []
+            for m in matchings:
+                coords = (m.get("geometry") or {}).get("coordinates") or []
+                pts = [(c[1], c[0]) for c in coords]
+                if not pts:
+                    continue
+                if not line:
+                    line.extend(pts)
+                else:
+                    bridge_gap = _haversine_m(line[-1], pts[0])
+                    if bridge_gap > 60:
+                        routed = await _osrm_route_pair(client, line[-1], pts[0])
+                        if routed:
+                            line.extend(routed[1:])
+                            continue
+                    line.extend(pts[1:] if bridge_gap < 15 else pts)
+            if len(line) < 2:
+                return None
+            fixes = [(p["lat"], p["lng"]) for p in sub]
+            line = _remove_spurs(line, fixes)
+            return {"segments": [line], "matched": True, "notes": ["osrm-match"], "engine": "osrm"}
+    except Exception:
+        return None
+
+
+async def _bridge_gap(a: tuple, b: tuple, dt_s: float):
+    """Try Valhalla /route first, then OSRM /route, returning road coords if plausible."""
+    chord = _haversine_m(a, b)
+    if chord < 50:
+        return None
+    geo, length = await _route_between(a, b)
+    if geo and length <= max(2.8 * chord + 400, 1200) and (length / max(5.0, dt_s) * 3.6 <= 160):
+        return geo
+    async with httpx.AsyncClient(timeout=_TIMEOUT_S, headers=_UA) as client:
+        routed = await _osrm_route_pair(client, a, b)
+        if routed:
+            return routed
+    return None
+
+
 async def _assemble(trace, resp):
     shape = _decode_polyline6(resp["shape"])
     edges = resp["edges"]
@@ -301,6 +387,7 @@ async def _assemble(trace, resp):
     notes = []
     prev = None
     pending = []
+    bridge_budget = 6
     for i, p in enumerate(trace):
         raw = (p["lat"], p["lng"])
         if pos[i] is None:
@@ -312,25 +399,42 @@ async def _assemble(trace, resp):
         else:
             j = prev
             discontinuous = mps[j].get("end_route_discontinuity") or mps[i].get("begin_route_discontinuity")
+            dt = max(5.0, trace[i]["t"] - trace[j].get("t_end", trace[j]["t"]))
             if len(pending) >= 2:
-                line.extend(pending)
-                line.append(pos[i][1])
-                notes.append("offroad")
+                routed = None
+                if bridge_budget > 0 and _haversine_m(pos[j][1], pos[i][1]) >= 60:
+                    bridge_budget -= 1
+                    routed = await _bridge_gap(pos[j][1], pos[i][1], dt)
+                if routed:
+                    line.extend(routed[1:])
+                    notes.append("bridge-unmatched")
+                else:
+                    line.extend(pending)
+                    line.append(pos[i][1])
+                    notes.append("offroad")
             elif pos[i][0] < pos[j][0]:
-                # Matched position stepped backwards on the path — matcher
-                # micro-regression or a flagged restart. Drawing it would
-                # zig-zag or loop along the road; keep the line monotonic
-                # instead. A genuine U-turn rejoins forward on the same road
-                # and loses nothing by collapsing onto it.
-                pending = []
-                continue
+                # Only suppress tiny <15m edge micro-regressions; larger turnarounds
+                # are routed on the road so U-turns/loops stay aligned to streets.
+                step_m = _haversine_m(pos[j][1], pos[i][1])
+                if step_m < 15.0:
+                    pending = []
+                    continue
+                if bridge_budget > 0 and step_m >= 50.0:
+                    bridge_budget -= 1
+                    routed = await _bridge_gap(pos[j][1], pos[i][1], dt)
+                    if routed:
+                        line.extend(routed[1:])
+                        notes.append("turnaround-bridge")
+                        pending = []
+                        prev = i
+                        continue
+                line.append(pos[i][1])
             elif discontinuous:
-                chord = _haversine_m(pos[j][1], pos[i][1])
-                geo, length = (None, None) if chord < 60 else await _route_between(pos[j][1], pos[i][1])
-                dt = max(5.0, trace[i]["t"] - trace[j].get("t_end", trace[j]["t"]))
-                plausible = geo and length <= 2 * chord + 300 and length / dt * 3.6 <= 150
-                if plausible:
-                    line.extend(geo[1:-1])
+                routed = await _bridge_gap(pos[j][1], pos[i][1], dt) if bridge_budget > 0 else None
+                if bridge_budget > 0:
+                    bridge_budget -= 1
+                if routed:
+                    line.extend(routed[1:-1])
                     notes.append("bridge")
                 else:
                     for k in range(j + 1, i):
@@ -385,17 +489,21 @@ async def match_trip_shape(points: Sequence[dict], before=None, after=None) -> O
 
     resp = await _trace_attributes(trace)
     if not resp or "shape" not in resp or not resp.get("edges"):
-        return None
+        return await _osrm_match_fallback(trace)
 
     try:
         line, notes = await _assemble(trace, resp)
     except (KeyError, IndexError, TypeError, ValueError):
-        return None
+        return await _osrm_match_fallback(trace)
 
     fixes = [(p["lat"], p["lng"]) for p in trace]
     line = _remove_spurs(line, fixes)
     any_matched = any(mp.get("type") != "unmatched" and "edge_index" in mp for mp in resp["matched_points"])
-    return {"segments": [line], "matched": bool(any_matched), "notes": notes}
+    if not any_matched:
+        osrm_res = await _osrm_match_fallback(trace)
+        if osrm_res:
+            return osrm_res
+    return {"segments": [line], "matched": bool(any_matched), "notes": notes, "engine": "valhalla"}
 
 
 def trip_fingerprint(points: Sequence[dict], params_version: str) -> str:

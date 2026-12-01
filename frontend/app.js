@@ -201,6 +201,39 @@ let allVehicles = [];
 let isHistoryMode = false;
 const addressCache = new Map(); // Global cache for reverse geocoding
 const addressPending = new Map();
+const _ADDR_LS_KEY = 'inferth_addr_cache_v1';
+(function _loadPersistedAddressCache() {
+    try {
+        const raw = localStorage.getItem(_ADDR_LS_KEY);
+        if (raw) {
+            const entries = JSON.parse(raw);
+            if (Array.isArray(entries)) {
+                entries.slice(-800).forEach(([k, v]) => {
+                    if (typeof k === 'string' && typeof v === 'string') addressCache.set(k, v);
+                });
+            }
+        }
+    } catch (_) {}
+})();
+let _addrSaveTimer = null;
+function _scheduleSaveAddressCache() {
+    clearTimeout(_addrSaveTimer);
+    _addrSaveTimer = setTimeout(() => {
+        try {
+            const arr = Array.from(addressCache.entries()).slice(-800);
+            localStorage.setItem(_ADDR_LS_KEY, JSON.stringify(arr));
+        } catch (_) {}
+    }, 600);
+}
+function getCachedAddressSync(lat, lng) {
+    if (typeof lat !== 'number' || typeof lng !== 'number') return null;
+    const exactKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    if (addressCache.has(exactKey)) return addressCache.get(exactKey);
+    const areaKey = `area:${lat.toFixed(3)},${lng.toFixed(3)}`;
+    return addressCache.has(areaKey) ? addressCache.get(areaKey) : null;
+}
+const _routeApiCache = new Map();
+const _osrmLegCache = new Map();
 let fleetChartDashboard = null;
 let fleetChartReports = null;
 let historyMarkers = []; // Track markers added during history view
@@ -4504,17 +4537,23 @@ function updateVehicleCard(id, speed, timestamp, lat, lng) {
 }
 
 // Reverse Geocoding Helper
-async function getAddress(lat, lng) {
+async function getAddress(lat, lng, isStillRelevant = null) {
+    const syncHit = getCachedAddressSync(lat, lng);
+    if (syncHit) return syncHit;
     if (Date.now() < geocodingRateLimitExpiry) return null;
+    if (typeof isStillRelevant === 'function' && !isStillRelevant()) return null;
 
     const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
-    if (addressCache.has(cacheKey)) return addressCache.get(cacheKey);
     if (addressPending.has(cacheKey)) return addressPending.get(cacheKey);
 
     const slot = Math.max(Date.now(), nominatimNextSlot);
-    nominatimNextSlot = slot + 1100;
-    const lookup = new Promise(resolve => setTimeout(resolve, slot - Date.now()))
-        .then(() => lookupAddress(lat, lng, cacheKey))
+    nominatimNextSlot = slot + 1050;
+    const waitMs = Math.max(0, slot - Date.now());
+    const lookup = new Promise(resolve => setTimeout(resolve, waitMs))
+        .then(() => {
+            if (typeof isStillRelevant === 'function' && !isStillRelevant()) return null;
+            return lookupAddress(lat, lng, cacheKey);
+        })
         .finally(() => addressPending.delete(cacheKey));
     addressPending.set(cacheKey, lookup);
     return lookup;
@@ -4559,12 +4598,14 @@ async function lookupAddress(lat, lng, cacheKey) {
             || `${lat.toFixed(4)}, ${lng.toFixed(4)}`; // Final fallback: raw GPS coords
         
         addressCache.set(cacheKey, street);
+        addressCache.set(`area:${lat.toFixed(3)},${lng.toFixed(3)}`, street);
         
         // Limit cache size
-        if (addressCache.size > 500) {
+        if (addressCache.size > 1600) {
             const firstKey = addressCache.keys().next().value;
             addressCache.delete(firstKey);
         }
+        _scheduleSaveAddressCache();
         
         return street;
     } catch (e) {
@@ -5861,14 +5902,16 @@ function metersToPolyline(p, line) {
 }
 
 function routeAcceptable(route, items, raw) {
-    if (!legsPlausible(route, items).every(Boolean) || backtrackCount(route.coords) > 0) return false;
+    // Allow out-and-back / cul-de-sac turnarounds along the same road; only
+    // reject legs that fail plausibility or drift far off the recorded fixes.
+    if (!legsPlausible(route, items).every(Boolean)) return false;
     let maxChordM = 0;
     for (let k = 0; k < items.length - 1; k++) {
         maxChordM = Math.max(maxChordM, haversineDistanceKm(items[k].lat, items[k].lng, items[k + 1].lat, items[k + 1].lng) * 1000);
     }
     const dense = maxChordM <= 200;
     const reference = dense ? raw : items.map(w => [w.lat, w.lng]);
-    const toleranceM = dense ? 40 : Math.max(60, 0.6 * maxChordM);
+    const toleranceM = dense ? 65 : Math.max(85, 0.7 * maxChordM);
     for (let i = 0; i < route.coords.length; i += 2) {
         if (metersToPolyline(route.coords[i], reference) > toleranceM) return false;
     }
@@ -5879,15 +5922,10 @@ async function routeRun(piece, items, budget) {
     if (budget.calls > 0 && budget.alive()) {
         budget.calls--;
         const route = await osrmRouteThrough(piece, items)
-            || (items.length === 2 ? await osrmPlainRoute(items) : null);
+            || await osrmPlainRoute(items);
         const raw = piece.slice(items[0].i, items[items.length - 1].i + 1).map(p => [p.lat, p.lng]);
         if (route && routeAcceptable(route, items, raw)) return [{ coords: route.coords, routed: true }];
         if (items.length === 2) {
-            // A two-fix trip on a road that doubles back slightly (one-way loop,
-            // a U-turn at the gate) fails the backtrack test, and the old
-            // fallback drew the straight chord between the fixes — a line
-            // cutting across the blocks. A road route of plausible length is
-            // still the road the vehicle actually drove.
             if (route && legsPlausible(route, items).every(Boolean)) {
                 return [{ coords: route.coords, routed: true }];
             }
@@ -6929,12 +6967,7 @@ function updateHistorySummaryStrip(distKm, tripsCount, stopsCount, maxSpeed) {
 const _tripMatchCache = new Map();
 async function matchTripSegments(id, item) {
     const real = item.points.filter(p => !p.stitched);
-    if (real.length < 2) return null;
-    // A trip recorded with a handful of fixes has no shape for the matching
-    // engine to follow: it either rejects the trace or spends half a minute
-    // returning nothing, and the caller is then left drawing the raw chord.
-    // Short traces are routed locally instead (see prepareDrawSegments).
-    if (real.length < 4) return null;
+    if (real.length < 3) return null;
     const first = real[0], last = real[real.length - 1];
     const startIso = parseTimestamp(first.timestamp).toISOString();
     const endIso = parseTimestamp(last.timestamp).toISOString();
@@ -7022,24 +7055,14 @@ async function buildMatchedTripSegments(id, trips, isCurrent) {
         // stretch, so it is only trustworthy when it is one continuous piece
         // covering essentially the whole drive — one dropped leg on a 5 km trip
         // is a visible gap.
-        const matched = results[i] ? mergeNearbySegments(results[i], 0.06) : null;
-        // A matched piece is only a road when it has corners. Two fixes joined by
-        // a straight chord can cover the same distance as the trace and still be
-        // a line through the blocks between them.
-        const matchedKm = (matched && matched.length === 1) ? routeSegmentsKm(matched) : 0;
-        const chordKm = (matched && matched.length === 1)
-            ? haversineDistanceKm(
-                matched[0][0][0], matched[0][0][1],
-                matched[0][matched[0].length - 1][0], matched[0][matched[0].length - 1][1])
-            : 0;
-        const roadLike = matchedKm > 0 && !(chordKm > 0.1 && matchedKm < chordKm * 1.02);
-        const complete = matched && matched.length === 1 && roadLike &&
-            matchedKm >= 0.95 * routeSegmentsKm(trace);
-        segs.push(...(complete ? matched : trace));
+        const traceKm = routeSegmentsKm(trace);
+        const matched = results[i] ? mergeNearbySegments(results[i], 0.10) : null;
+        const matchedKm = matched ? routeSegmentsKm(matched) : 0;
+        const plausible = matched && matched.length >= 1 && matchedKm > 0
+            && (traceKm <= 0.1 || (matchedKm >= 0.65 * traceKm && matchedKm <= Math.max(3.0 * traceKm, traceKm + 1.0)));
+        segs.push(...(plausible ? matched : trace));
     });
-    // Trips that meet at the same parking spot draw as one line, so a day view
-    // no longer looks like unrelated strokes on the same road.
-    return mergeNearbySegments(segs, 0.06);
+    return mergeNearbySegments(segs, 0.08);
 }
 
 // Total driven length of a list of [lat,lng] segments, in km.
@@ -7058,14 +7081,10 @@ function routeSegmentsKm(segments) {
 // between its two ends, so a short trip follows the road instead of cutting
 // across the blocks. Road-matched geometry is dense enough that nothing here
 // fires for it, and the call budget keeps a month view from flooding OSRM.
-const ROADIFY_MIN_CHORD_KM = 0.12;
-const ROADIFY_MAX_CALLS = 25;
-// A tracker that reports a run of evenly spaced fixes with no scatter at all is
-// not describing a drive, it is drawing a straight line between two positions
-// (interpolated / buffered data). Each chord in such a run is only metres long,
-// so the per-chord pass below never fires and the whole run cuts across the
-// blocks. Such a run is routed as one leg instead.
-const STRAIGHT_TRACE_MIN_KM = 0.15;
+const ROADIFY_MIN_CHORD_KM = 0.06;
+const ROADIFY_MAX_CHORD_KM = 15.0;
+const ROADIFY_MAX_CALLS = 30;
+const STRAIGHT_TRACE_MIN_KM = 0.12;
 const STRAIGHT_TRACE_MIN_DEV_M = 12;
 
 function isStraightLineTrace(seg) {
@@ -7085,53 +7104,88 @@ function isStraightLineTrace(seg) {
     return maxDev <= Math.max(STRAIGHT_TRACE_MIN_DEV_M, chordKm * 1000 * 0.05);
 }
 
-async function roadifyStraightChords(segments, isCurrent = () => true) {
-    let calls = ROADIFY_MAX_CALLS;
-    const out = [];
-    for (const seg of (Array.isArray(segments) ? segments : [])) {
-        if (!Array.isArray(seg) || seg.length < 2) continue;
-        if (isStraightLineTrace(seg) && calls > 0 && isCurrent()) {
-            calls--;
-            const a = seg[0], b = seg[seg.length - 1];
-            const chord = haversineDistanceKm(a[0], a[1], b[0], b[1]);
-            const road = await osrmPlainRoute([
-                { lat: a[0], lng: a[1] },
-                { lat: b[0], lng: b[1] },
-            ]);
-            if (road) {
-                const roadKm = routeSegmentsKm([road.coords]);
-                if (roadKm <= chord * 3 + 0.4) {
-                    out.push(road.coords);
-                    continue;
-                }
-            }
-        }
-        const line = [seg[0]];
-        for (let i = 1; i < seg.length; i++) {
-            const a = line[line.length - 1];
-            const b = seg[i];
-            const chord = haversineDistanceKm(a[0], a[1], b[0], b[1]);
-            if (chord > ROADIFY_MIN_CHORD_KM && calls > 0 && isCurrent()) {
-                calls--;
-                const road = await osrmPlainRoute([
-                    { lat: a[0], lng: a[1] },
-                    { lat: b[0], lng: b[1] },
-                ]);
-                if (road) {
-                    const roadKm = routeSegmentsKm([road.coords]);
-                    // Reject a detour no drive of that length could have made.
-                    if (roadKm <= chord * 3 + 0.4) {
-                        line.push(...road.coords.slice(1));
-                        continue;
-                    }
-                }
-            }
-            line.push(b);
-        }
-        out.push(line);
+async function _cachedOsrmLeg(a, b) {
+    const chord = haversineDistanceKm(a[0], a[1], b[0], b[1]);
+    if (chord < ROADIFY_MIN_CHORD_KM || chord > ROADIFY_MAX_CHORD_KM) return null;
+    const key = `${a[0].toFixed(5)},${a[1].toFixed(5)}->${b[0].toFixed(5)},${b[1].toFixed(5)}`;
+    if (_osrmLegCache.has(key)) return _osrmLegCache.get(key);
+    const road = await osrmPlainRoute([
+        { lat: a[0], lng: a[1] },
+        { lat: b[0], lng: b[1] },
+    ]);
+    let picked = null;
+    if (road && Array.isArray(road.coords) && road.coords.length >= 2) {
+        const roadKm = routeSegmentsKm([road.coords]);
+        if (roadKm <= chord * 3.0 + 0.5) picked = road.coords;
     }
+    if (_osrmLegCache.size > 1000) _osrmLegCache.clear();
+    _osrmLegCache.set(key, picked);
+    return picked;
+}
+
+async function roadifyStraightChords(segments, isCurrent = () => true) {
+    const srcSegs = Array.isArray(segments) ? segments : [];
+    const tasks = [];
+    const perSegPlan = srcSegs.map(seg => {
+        if (!Array.isArray(seg) || seg.length < 2) return null;
+        if (isStraightLineTrace(seg) && tasks.length < ROADIFY_MAX_CALLS) {
+            const job = { a: seg[0], b: seg[seg.length - 1], res: null };
+            tasks.push(job);
+            return { whole: job };
+        }
+        const pairs = [];
+        let lastKept = seg[0];
+        for (let i = 1; i < seg.length; i++) {
+            const b = seg[i];
+            const chord = haversineDistanceKm(lastKept[0], lastKept[1], b[0], b[1]);
+            if (chord > ROADIFY_MIN_CHORD_KM && chord <= ROADIFY_MAX_CHORD_KM && tasks.length < ROADIFY_MAX_CALLS) {
+                const job = { a: lastKept, b, res: null };
+                tasks.push(job);
+                pairs.push({ job, fallback: b });
+            } else {
+                pairs.push({ point: b });
+            }
+            lastKept = b;
+        }
+        return { first: seg[0], pairs };
+    });
+
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
+        while (cursor < tasks.length && isCurrent()) {
+            const job = tasks[cursor++];
+            job.res = await _cachedOsrmLeg(job.a, job.b);
+        }
+    });
+    if (tasks.length > 0) await Promise.all(workers);
+    if (!isCurrent()) return [];
+
+    const out = [];
+    perSegPlan.forEach(plan => {
+        if (!plan) return;
+        if (plan.whole) {
+            if (plan.whole.res) {
+                out.push(plan.whole.res);
+                return;
+            }
+            out.push([plan.whole.a, plan.whole.b]);
+            return;
+        }
+        const line = [plan.first];
+        plan.pairs.forEach(step => {
+            if (step.job) {
+                if (step.job.res) line.push(...step.job.res.slice(1));
+                else line.push(step.fallback);
+            } else {
+                line.push(step.point);
+            }
+        });
+        out.push(line);
+    });
     return out;
 }
+
+const _preparedRouteCache = new Map();
 
 async function renderAndPrepareRouteOnMap(id, inputPoints, autoPlay = false, opts = {}) {
     if (!Array.isArray(inputPoints) || inputPoints.length === 0) return false;
@@ -7146,10 +7200,6 @@ async function renderAndPrepareRouteOnMap(id, inputPoints, autoPlay = false, opt
     clearAllRoutePolylines();
 
     const sortedPoints = [...inputPoints].sort((a, b) => parseTimestamp(a.timestamp) - parseTimestamp(b.timestamp));
-    // Timeline points arrive already cleaned by loadAssetHistory. Filtering a
-    // second time re-runs burst reordering and the spike passes on a subset,
-    // which can drop the first/last fix of a trip — the drawn line then stops
-    // short of the endpoints and reads as an incomplete track.
     const filteredPoints = opts.cleaned ? sortedPoints : filterValidRoutePoints(sortedPoints);
     if (filteredPoints.length < 2) return false;
 
@@ -7157,63 +7207,67 @@ async function renderAndPrepareRouteOnMap(id, inputPoints, autoPlay = false, opt
     const isCurrent = () => drawSeq === routeDrawSeq;
     const traceSegments = splitTraceAtGaps(filteredPoints);
     if (traceSegments.length === 0) return false;
-    // Draw the recorded trace at once in every case, so a trip card can never
-    // leave the map blank while road matching is still in flight.
-    drawRouteLayers(id, traceSegments, waypoints, true);
 
     const trips = Array.isArray(opts.trips) ? opts.trips : [{ points: filteredPoints, id: 'adhoc' }];
-    // A long range (day/week/month, hundreds of trips) is never road-snapped.
-    // The matcher already refuses those; the OSRM fallback used to run over the
-    // whole range and its partial, rate-limited output could replace a complete
-    // recorded trace with fragments. Draw the recorded line and stop there.
     const roadSnapWorthwhile = !Array.isArray(opts.trips) || opts.trips.length <= MATCH_TRIP_LIMIT;
+    const cacheKey = `${id}|${filteredPoints[0].timestamp}|${filteredPoints[filteredPoints.length - 1].timestamp}|${filteredPoints.length}|${trips.length}`;
 
-    // Road preparation: matcher first, then the straight-chord pass. Shared by
-    // the auto-play path, which used to return before any of this ran — with
-    // "Auto-play trip animation" on, a trip card drew its raw recorded chord
-    // (a diagonal across the blocks) and never the road.
+    if (_preparedRouteCache.has(cacheKey)) {
+        const cachedSegs = _preparedRouteCache.get(cacheKey);
+        drawRouteLayers(id, cachedSegs.map(seg => densifyCoordList(seg, 20)), waypoints, true);
+        if (autoPlay) {
+            if (window.innerWidth < 768) {
+                const sidebar = document.getElementById('sidebar');
+                if (sidebar) sidebar.classList.add('collapsed');
+                syncWorkspaceLayout();
+            }
+            setTimeout(() => {
+                if (drawSeq !== routeDrawSeq) return;
+                if (map) map.invalidateSize();
+                playRoute();
+            }, 60);
+        }
+        return true;
+    }
+
+    drawRouteLayers(id, traceSegments, waypoints, true);
+
     const prepareDrawSegments = async () => {
-        // A short trip (one card, a few hundred metres) is routed locally: the
-        // road pass below turns every long chord into the driving route in a
-        // few hundred milliseconds. The server matcher and the full-trace OSRM
-        // fallback are both slow and both answer nothing useful for a trace of
-        // two or three fixes, so waiting on them only delays the redraw — and a
-        // superseded render leaves the raw chord on the map.
-        const shortTrip = routeSegmentsKm(traceSegments) <= 3;
-        const matched = shortTrip ? null : await buildMatchedTripSegments(id, trips, isCurrent);
+        const matched = await buildMatchedTripSegments(id, trips, isCurrent);
         if (!isCurrent()) return null;
-        const snapped = shortTrip
-            ? null
-            : (matched || (roadSnapWorthwhile ? await snapRouteToRoad(filteredPoints, isCurrent) : null));
-        if (!isCurrent()) return null; // stopped/cleared while matching was in flight
-        const snappedSegments = snapped ? mergeNearbySegments(snapped.segments, 0.06) : null;
-        if (snappedSegments && !matched && routeSegmentsKm(snappedSegments) < 0.7 * routeSegmentsKm(traceSegments)) {
-            return []; // the recorded trace is complete, the patched route is not
+        // buildMatchedTripSegments returns an Array of segments; snapRouteToRoad returns { segments, matched }.
+        let rawSnapped = (Array.isArray(matched) && matched.length) ? matched : null;
+        if (!rawSnapped && roadSnapWorthwhile) {
+            const osrmRes = await snapRouteToRoad(filteredPoints, isCurrent);
+            if (!isCurrent()) return null;
+            rawSnapped = (osrmRes && Array.isArray(osrmRes.segments) && osrmRes.segments.length) ? osrmRes.segments : null;
+        }
+        const snappedSegments = rawSnapped ? mergeNearbySegments(rawSnapped, 0.08) : null;
+        if (snappedSegments && !matched && routeSegmentsKm(snappedSegments) < 0.55 * routeSegmentsKm(traceSegments)) {
+            return [];
         }
         let drawSegments = (snappedSegments && snappedSegments.length) ? snappedSegments : traceSegments;
         if (roadSnapWorthwhile) {
             drawSegments = await roadifyStraightChords(drawSegments, isCurrent);
             if (!isCurrent()) return null;
         }
+        if (drawSegments && drawSegments.length) {
+            if (_preparedRouteCache.size > 80) _preparedRouteCache.clear();
+            _preparedRouteCache.set(cacheKey, drawSegments);
+        }
         return drawSegments || [];
     };
 
-    // Play must start immediately. Waiting for the road matcher to walk every
-    // trip in a multi-day range (hundreds of HTTP calls) left the marker frozen
-    // for minutes, which read as "Play does nothing". Playback therefore runs
-    // on the recorded trace; only a drawn, paused route waits for snapped roads.
     if (autoPlay) {
         if (window.innerWidth < 768) {
             const sidebar = document.getElementById('sidebar');
             if (sidebar) sidebar.classList.add('collapsed');
             syncWorkspaceLayout();
         }
-        // One short trip is cheap to prepare and must not animate a chord across
-        // the blocks; a long range still starts instantly on the recorded trace.
-        if (Array.isArray(opts.trips) && opts.trips.length === 1 && routeSegmentsKm(traceSegments) <= 3) {
+        if (Array.isArray(opts.trips) && opts.trips.length <= 3) {
             const prepared = await prepareDrawSegments();
             if (!isCurrent()) return false;
-            if (prepared && prepared.length) drawRouteLayers(id, prepared, waypoints, true);
+            if (prepared && prepared.length) drawRouteLayers(id, prepared.map(seg => densifyCoordList(seg, 20)), waypoints, true);
         }
         setTimeout(() => {
             if (drawSeq !== routeDrawSeq) return;
@@ -7370,19 +7424,30 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
         const urlPath = `/positions/routes/${id}?start_date=${encodeURIComponent(sd.toISOString())}&end_date=${encodeURIComponent(ed.toISOString())}`;
 
         const signal = beginHistoryFetch();
-        const response = (window.AuthManager && typeof window.AuthManager.fetchAPI === 'function')
-            ? await window.AuthManager.fetchAPI(urlPath, { signal })
-            : await fetch(`${API_URL}${urlPath}`, {
-                headers: { 'Authorization': `Bearer ${localStorage.getItem('auth_token')}` },
-                signal
-            });
+        const isCurrentHistoryLoad = () => drawSeq === routeDrawSeq;
+        const rangeEndsPast = ed.getTime() < (Date.now() - 10 * 60 * 1000);
+        const cacheTtlMs = rangeEndsPast ? 300000 : 15000;
+        const cachedEntry = _routeApiCache.get(urlPath);
+        let data;
+        if (cachedEntry && (Date.now() - cachedEntry.ts) < cacheTtlMs) {
+            data = cachedEntry.data;
+        } else {
+            const response = (window.AuthManager && typeof window.AuthManager.fetchAPI === 'function')
+                ? await window.AuthManager.fetchAPI(urlPath, { signal })
+                : await fetch(`${API_URL}${urlPath}`, {
+                    headers: { 'Authorization': `Bearer ${localStorage.getItem('auth_token')}` },
+                    signal
+                });
 
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
+            if (!response.ok) {
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+
+            data = await response.json();
+            if (_routeApiCache.size > 40) _routeApiCache.clear();
+            _routeApiCache.set(urlPath, { data, ts: Date.now() });
         }
-
-        const data = await response.json();
-        if (drawSeq !== routeDrawSeq) return; // cleared or superseded while fetching
+        if (!isCurrentHistoryLoad()) return; // cleared or superseded while fetching
         timeline.innerHTML = '';
 
         if (!data.points || data.points.length === 0) {
@@ -7757,6 +7822,7 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
             };
         }
 
+        const isCurrentCard = () => drawSeq === routeDrawSeq;
         consolidatedTimeline.forEach((itemData, tIdx) => {
             const item = document.createElement('div');
             item.className = `timeline-item timeline-${itemData.type}`;
@@ -7766,6 +7832,8 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
             const durText = formatDurationMins(itemData.duration);
 
             if (itemData.type === 'trip') {
+                const cachedS = getCachedAddressSync(itemData.start.lat, itemData.start.lng);
+                const cachedE = getCachedAddressSync(itemData.end.lat, itemData.end.lng);
                 item.innerHTML = `
                     <div class="timeline-icon"><i class="fas fa-route"></i></div>
                     <div class="timeline-content">
@@ -7774,19 +7842,23 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
                             <span class="timeline-play-pill"><i class="fas fa-play"></i> Play</span>
                         </div>
                         <div class="timeline-title">Trip · ${itemData.distance} km · ${durText}</div>
-                        <div class="timeline-desc" id="addr-trip-start-${itemData.id}">Resolving origin…</div>
-                        <div class="timeline-desc" id="addr-trip-end-${itemData.id}">Resolving destination…</div>
+                        <div class="timeline-desc" id="addr-trip-start-${itemData.id}">${cachedS ? `<strong>From:</strong> ${escapeHTML(cachedS)}` : 'Resolving origin…'}</div>
+                        <div class="timeline-desc" id="addr-trip-end-${itemData.id}">${cachedE ? `<strong>To:</strong> ${escapeHTML(cachedE)}` : 'Resolving destination…'}</div>
                     </div>
                 `;
 
-                setTimeout(async () => {
-                    const sAddr = await getAddress(itemData.start.lat, itemData.start.lng);
-                    const eAddr = await getAddress(itemData.end.lat, itemData.end.lng);
-                    const sEl = document.getElementById(`addr-trip-start-${itemData.id}`);
-                    const eEl = document.getElementById(`addr-trip-end-${itemData.id}`);
-                    if (sEl) sEl.innerHTML = `<strong>From:</strong> ${escapeHTML(sAddr || 'Recorded coordinates')}`;
-                    if (eEl) eEl.innerHTML = `<strong>To:</strong> ${escapeHTML(eAddr || 'Recorded coordinates')}`;
-                }, 40 * (tIdx + 1));
+                if (!cachedS || !cachedE) {
+                    (async () => {
+                        const sAddr = cachedS || await getAddress(itemData.start.lat, itemData.start.lng, isCurrentCard);
+                        if (!isCurrentCard()) return;
+                        const eAddr = cachedE || await getAddress(itemData.end.lat, itemData.end.lng, isCurrentCard);
+                        if (!isCurrentCard()) return;
+                        const sEl = document.getElementById(`addr-trip-start-${itemData.id}`);
+                        const eEl = document.getElementById(`addr-trip-end-${itemData.id}`);
+                        if (sEl) sEl.innerHTML = `<strong>From:</strong> ${escapeHTML(sAddr || 'Recorded coordinates')}`;
+                        if (eEl) eEl.innerHTML = `<strong>To:</strong> ${escapeHTML(eAddr || 'Recorded coordinates')}`;
+                    })();
+                }
 
                 item.onclick = async () => {
                     document.querySelectorAll('#detail-timeline .timeline-item').forEach(el => el.classList.remove('active'));
@@ -7794,6 +7866,7 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
                     await renderAndPrepareRouteOnMap(id, itemData.points, historyAutoPlayTrips(), { trips: [itemData], cleaned: true });
                 };
             } else {
+                const cachedStop = getCachedAddressSync(itemData.lat, itemData.lng);
                 item.innerHTML = `
                     <div class="timeline-icon"><i class="fas fa-parking"></i></div>
                     <div class="timeline-content">
@@ -7802,15 +7875,18 @@ async function loadAssetHistory(id, startDateStr, endDateStr) {
                             <span class="timeline-stop-pill">${durText}</span>
                         </div>
                         <div class="timeline-title">Parked / Stationary</div>
-                        <div class="timeline-desc" id="addr-stop-${itemData.id}">Resolving location…</div>
+                        <div class="timeline-desc" id="addr-stop-${itemData.id}">${cachedStop ? `<strong>At:</strong> ${escapeHTML(cachedStop)}` : 'Resolving location…'}</div>
                     </div>
                 `;
 
-                setTimeout(async () => {
-                    const addr = await getAddress(itemData.lat, itemData.lng);
-                    const el = document.getElementById(`addr-stop-${itemData.id}`);
-                    if (el) el.innerHTML = `<strong>At:</strong> ${escapeHTML(addr || `${itemData.lat.toFixed(4)}, ${itemData.lng.toFixed(4)}`)}`;
-                }, 40 * (tIdx + 1));
+                if (!cachedStop) {
+                    (async () => {
+                        const addr = await getAddress(itemData.lat, itemData.lng, isCurrentCard);
+                        if (!isCurrentCard()) return;
+                        const el = document.getElementById(`addr-stop-${itemData.id}`);
+                        if (el) el.innerHTML = `<strong>At:</strong> ${escapeHTML(addr || `${itemData.lat.toFixed(4)}, ${itemData.lng.toFixed(4)}`)}`;
+                    })();
+                }
 
                 item.onclick = () => {
                     document.querySelectorAll('#detail-timeline .timeline-item').forEach(el => el.classList.remove('active'));

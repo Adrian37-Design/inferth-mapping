@@ -547,18 +547,19 @@ async def match_device_trip(
     if result is None:
         return {"segments": [], "matched": False, "engine": "unavailable"}
 
+    engine = result.get("engine", "valhalla")
     if row:
         row.fingerprint = fingerprint
         row.segments = result["segments"]
-        row.engine = "valhalla"
+        row.engine = engine
     else:
         db.add(MatchedRoute(
             device_id=device_id, start_ts=start_dt, end_ts=end_dt,
-            fingerprint=fingerprint, segments=result["segments"], engine="valhalla"
+            fingerprint=fingerprint, segments=result["segments"], engine=engine
         ))
     await db.commit()
 
-    return {"segments": result["segments"], "matched": result["matched"], "engine": "valhalla"}
+    return {"segments": result["segments"], "matched": result["matched"], "engine": engine}
 
 
 @router.get("/routes/{device_id}")
@@ -619,15 +620,40 @@ async def get_device_route(
             item["break"] = True
         return item
 
+    def _compact_points(pts):
+        """Drop middle stationary duplicates while keeping arrival, departure, and breaks."""
+        n = len(pts)
+        if n <= 2:
+            return [_out(q, True) for q in pts]
+        compact = []
+        for idx, q in enumerate(pts):
+            if idx == 0 or idx == n - 1 or q.get("break") or (q.get("speed") or 0) > 0:
+                compact.append(_out(q, True))
+                continue
+            prev, nxt = pts[idx - 1], pts[idx + 1]
+            same_prev = (q["lat"] == prev["lat"] and q["lng"] == prev["lng"])
+            same_next = (q["lat"] == nxt["lat"] and q["lng"] == nxt["lng"])
+            if not (same_prev and same_next and not nxt.get("break") and (nxt.get("speed") or 0) == 0):
+                compact.append(_out(q, True))
+        return compact
+
+    def _compact_segment_points(seg):
+        pts = seg["points"]
+        if seg["kind"] == "stop" and len(pts) > 2:
+            return [_out(pts[0]), _out(pts[-1])]
+        return _compact_points(pts)
+
+    compact_points = _compact_points(track["points"])
+
     return {
         "device_id": device_id,
-        "points": [_out(q, True) for q in track["points"]],
+        "points": compact_points,
         "segments": [
             {
                 "kind": seg["kind"],
                 "distance_km": seg["distance_km"],
                 "max_speed_kmh": seg["max_speed_kmh"],
-                "points": [_out(q) for q in seg["points"]],
+                "points": _compact_segment_points(seg),
             }
             for seg in track["segments"]
         ],
